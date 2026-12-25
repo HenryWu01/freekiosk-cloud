@@ -154,11 +154,20 @@ func Heartbeat(r *web.Request) *web.Response {
 		dev.TelemetryJSON = services.EncodeJSON(telemetry)
 		svc.RecordTelemetrySnapshot(dev.DeviceID, telemetry, now)
 	}
+	var reportedNormCfg map[string]any
+	hasFreshReportedCfg := false
 	if cfgVal, ok := body["config"]; ok {
 		if cfgMap, ok := cfgVal.(map[string]any); ok {
 			dev.ConfigJSON = services.EncodeJSON(cfgMap)
+			reportedNormCfg, _ = services.NormalizeFreeKioskConfig(cfgMap)
+			hasFreshReportedCfg = len(reportedNormCfg) > 0
 		}
 	}
+	baseStoredCfg := reportedNormCfg
+	if !hasFreshReportedCfg && dev.ConfigJSON != "" {
+		baseStoredCfg, _ = services.NormalizeFreeKioskConfig(services.DecodeJSONMap(dev.ConfigJSON))
+	}
+
 	if sensVal, ok := body["sensitive_config"]; ok {
 		if sensMap, ok := sensVal.(map[string]any); ok {
 			// Device never exports PIN; persist reported secrets encrypted at rest with AES-256-GCM.
@@ -183,10 +192,14 @@ func Heartbeat(r *web.Request) *web.Response {
 	dev.ConfigVersion = reportedVersion
 
 	// Confirm any in-flight ConfigPush records whose target version has been reported back by the device
+	justConfirmedPush := false
+	confirmSource := "device_heartbeat"
 	if reportedVersion > 0 {
 		var confirmed []models.ConfigPush
 		svc.DB.Where("device_id = ? AND status IN ? AND config_version <= ?", dev.DeviceID, []string{"pending", "sent"}, reportedVersion).Find(&confirmed)
 		if len(confirmed) > 0 {
+			justConfirmedPush = true
+			confirmSource = confirmed[len(confirmed)-1].Kind
 			_ = svc.DB.Model(&models.ConfigPush{}).
 				Where("device_id = ? AND status IN ? AND config_version <= ?", dev.DeviceID, []string{"pending", "sent"}, reportedVersion).
 				Updates(map[string]any{"status": "success", "completed_at": &now}).Error
@@ -194,6 +207,21 @@ func Heartbeat(r *web.Request) *web.Response {
 				"config_version": reportedVersion,
 			})
 		}
+	}
+
+	// Track deduplicated ConfigRevision snapshots and reset drift retry counter on fresh local config changes
+	if hasFreshReportedCfg {
+		newHash := services.CanonicalConfigHash(reportedNormCfg)
+		if dev.LastConfigHash != "" && newHash != dev.LastConfigHash && !justConfirmedPush {
+			// Local edit detected on the tablet: reset drift remediation attempt counter so we immediately re-enforce
+			dev.DriftRemediationAttempts = 0
+		}
+		dev.LastConfigHash = newHash
+		revSummary := ""
+		if justConfirmedPush {
+			revSummary = fmt.Sprintf("设备已应用下发配置 (v%d)", reportedVersion)
+		}
+		svc.RecordConfigRevision(dev.DeviceID, confirmSource, reportedVersion, reportedNormCfg, revSummary)
 	}
 
 	// Clear optional one-shot pending config/sensitive_config once device confirms applying it
@@ -209,11 +237,13 @@ func Heartbeat(r *web.Request) *web.Response {
 	}
 
 	// Confirm managed profile delivery if device reported the version we pushed
+	justConfirmedProfile := false
 	if dev.PendingProfileID != "" && dev.PendingConfigVersion > 0 && reportedVersion >= dev.PendingConfigVersion {
 		dev.AppliedProfileID = dev.PendingProfileID
 		dev.AppliedProfileVersion = dev.PendingProfileVersion
 		dev.PendingProfileID = ""
 		dev.PendingProfileVersion = 0
+		justConfirmedProfile = true
 	}
 
 	hasOneShot := dev.PendingConfigJSON != "" || dev.PendingSensitiveConfigEnc != ""
@@ -223,17 +253,17 @@ func Heartbeat(r *web.Request) *web.Response {
 	respConfigVersion := reportedVersion
 	deliveredProfileName := ""
 	deliveredProfileVer := 0
+	deliveredIsDriftRemediation := false
+	deliveredDriftCount := 0
 
 	if hasOneShot {
 		syncAction = "apply"
 		if dev.PendingConfigJSON != "" {
 			normalized, _ := services.NormalizeFreeKioskConfig(services.DecodeJSONMap(dev.PendingConfigJSON))
 			pendingConfig = normalized
-		} else if dev.ConfigJSON != "" {
+		} else if len(baseStoredCfg) > 0 {
 			// CloudSyncService.ts requires `data.config` to be truthy to apply `sensitive_config`.
-			// Echo the device's own last reported structured config so non-sensitive settings stay untouched.
-			normalized, _ := services.NormalizeFreeKioskConfig(services.DecodeJSONMap(dev.ConfigJSON))
-			pendingConfig = normalized
+			pendingConfig = baseStoredCfg
 		} else {
 			pendingConfig = map[string]any{}
 		}
@@ -244,17 +274,43 @@ func Heartbeat(r *web.Request) *web.Response {
 		}
 		respConfigVersion = dev.PendingConfigVersion
 	} else {
-		// Check Managed Profile auto-sync ONLY when effective SyncMode == "managed"
+		// Official Cloud-Authoritative Managed Profile sync + continuous Drift Detection & Auto-Remediation
 		resolved := svc.ResolveDeviceSync(dev)
 		if resolved.EffectiveSyncMode == services.SyncModeManaged && resolved.Profile != nil {
 			prof := resolved.Profile
-			if dev.AppliedProfileID != prof.ID || dev.AppliedProfileVersion < prof.Version {
+			profCfg, _ := services.NormalizeFreeKioskConfig(services.DecodeJSONMap(prof.ConfigJSON))
+			baseCfg := baseStoredCfg
+			if baseCfg == nil {
+				baseCfg = map[string]any{}
+			}
+
+			var drifts []services.ConfigDiffEntry
+			if hasFreshReportedCfg && len(profCfg) > 0 {
+				drifts = services.ComputeConfigDrift(profCfg, reportedNormCfg)
+				dev.ConfigDrifted = len(drifts) > 0
+				dev.DriftCount = len(drifts)
+				dev.DriftSummaryJSON = services.EncodeJSON(drifts)
+				if len(drifts) == 0 {
+					dev.DriftRemediationAttempts = 0
+				}
+			} else if justConfirmedProfile {
+				dev.ConfigDrifted = false
+				dev.DriftCount = 0
+				dev.DriftSummaryJSON = "[]"
+				dev.DriftRemediationAttempts = 0
+			}
+
+			needsInitialOrUpdate := dev.AppliedProfileID != prof.ID || dev.AppliedProfileVersion < prof.Version
+			needsDriftRemediation := hasFreshReportedCfg && !needsInitialOrUpdate && len(drifts) > 0 && dev.DriftRemediationAttempts < 2
+
+			if needsInitialOrUpdate || needsDriftRemediation {
 				targetVer := reportedVersion + 1
-				if prof.Version > targetVer {
+				if dev.PendingConfigVersion >= targetVer {
+					targetVer = dev.PendingConfigVersion + 1
+				}
+				if needsInitialOrUpdate && prof.Version > targetVer {
 					targetVer = prof.Version
 				}
-				baseCfg, _ := services.NormalizeFreeKioskConfig(services.DecodeJSONMap(dev.ConfigJSON))
-				profCfg, _ := services.NormalizeFreeKioskConfig(services.DecodeJSONMap(prof.ConfigJSON))
 				mergedCfg := services.DeepMergeMap(baseCfg, profCfg)
 
 				syncAction = "apply"
@@ -270,31 +326,55 @@ func Heartbeat(r *web.Request) *web.Response {
 				dev.PendingConfigVersion = targetVer
 				deliveredProfileName = prof.Name
 				deliveredProfileVer = prof.Version
+				if needsDriftRemediation {
+					dev.DriftRemediationAttempts++
+					deliveredIsDriftRemediation = true
+					deliveredDriftCount = len(drifts)
+				}
 			}
+		} else {
+			dev.ConfigDrifted = false
+			dev.DriftCount = 0
+			dev.DriftSummaryJSON = "[]"
+			dev.DriftRemediationAttempts = 0
 		}
 	}
 
 	if syncAction == "apply" {
 		if deliveredProfileName != "" {
-			// Record profile sync delivery once per target version
+			kind := "profile_sync"
+			summary := fmt.Sprintf("模板同步：%s (v%d → 设备 v%d)", deliveredProfileName, deliveredProfileVer, respConfigVersion)
+			detail := "sync_mode=managed"
+			auditAction := "config.delivered"
+			auditMsg := fmt.Sprintf("设备 %s 通过心跳拉取托管模板 %s (v%d)", services.DeviceDisplayName(dev), deliveredProfileName, deliveredProfileVer)
+
+			if deliveredIsDriftRemediation {
+				kind = "drift_remediation"
+				summary = fmt.Sprintf("配置漂移自动纠偏：%s（恢复 %d 项差异 · v%d）", deliveredProfileName, deliveredDriftCount, respConfigVersion)
+				detail = fmt.Sprintf("drift_count=%d · attempt=%d", deliveredDriftCount, dev.DriftRemediationAttempts)
+				auditAction = "config.drift_remediated"
+				auditMsg = fmt.Sprintf("检测到设备 %s 本地配置漂移 %d 项，已自动推送模板 %s 纠偏 (v%d)", services.DeviceDisplayName(dev), deliveredDriftCount, deliveredProfileName, respConfigVersion)
+			}
+
 			var existingCount int64
 			svc.DB.Model(&models.ConfigPush{}).
-				Where("device_id = ? AND kind = ? AND config_version = ? AND status IN ?", dev.DeviceID, "profile_sync", respConfigVersion, []string{"pending", "sent"}).
+				Where("device_id = ? AND kind = ? AND config_version = ? AND status IN ?", dev.DeviceID, kind, respConfigVersion, []string{"pending", "sent"}).
 				Count(&existingCount)
 			if existingCount == 0 {
 				_ = svc.DB.Create(&models.ConfigPush{
 					ID:            uuid.NewString(),
 					DeviceID:      dev.DeviceID,
-					Kind:          "profile_sync",
+					Kind:          kind,
 					ConfigVersion: respConfigVersion,
-					Summary:       fmt.Sprintf("模板同步：%s (v%d → 设备 v%d)", deliveredProfileName, deliveredProfileVer, respConfigVersion),
-					Detail:        "sync_mode=managed",
+					Summary:       summary,
+					Detail:        detail,
 					Status:        "sent",
 					CreatedAt:     now,
 					SentAt:        &now,
 				}).Error
-				svc.RecordAudit("device:"+dev.DeviceID, "config", "config.delivered", dev.DeviceID, fmt.Sprintf("设备 %s 通过心跳拉取托管模板 %s (v%d)", services.DeviceDisplayName(dev), deliveredProfileName, deliveredProfileVer), map[string]any{
+				svc.RecordAudit("system", "config", auditAction, dev.DeviceID, auditMsg, map[string]any{
 					"config_version": respConfigVersion,
+					"drift_count":    deliveredDriftCount,
 				})
 			}
 		} else {

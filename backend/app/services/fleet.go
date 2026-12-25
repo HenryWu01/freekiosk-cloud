@@ -64,7 +64,9 @@ type EffectiveSyncResolution struct {
 	ProfileSource     string // "device" | "group" | ""
 }
 
-// ResolveDeviceSync determines effective SyncMode ("monitor_only" | "managed") and active ConfigProfile.
+// ResolveDeviceSync determines effective SyncMode ("managed" | "monitor_only") and active ConfigProfile.
+// Aligned with official FreeKiosk Cloud: binding a profile or managed group defaults to cloud-authoritative "managed"
+// unless explicitly set to "monitor_only".
 func (s *CloudService) ResolveDeviceSync(dev *models.Device) EffectiveSyncResolution {
 	res := EffectiveSyncResolution{
 		EffectiveSyncMode: SyncModeMonitorOnly,
@@ -76,17 +78,6 @@ func (s *CloudService) ResolveDeviceSync(dev *models.Device) EffectiveSyncResolu
 		if err := s.DB.First(&g, "id = ?", *dev.GroupID).Error; err == nil {
 			group = &g
 			res.GroupName = g.Name
-		}
-	}
-
-	switch dev.SyncMode {
-	case SyncModeManaged, SyncModeMonitorOnly:
-		res.EffectiveSyncMode = dev.SyncMode
-	default:
-		if group != nil && (group.SyncMode == SyncModeManaged || group.SyncMode == SyncModeMonitorOnly) {
-			res.EffectiveSyncMode = group.SyncMode
-		} else {
-			res.EffectiveSyncMode = SyncModeMonitorOnly
 		}
 	}
 
@@ -105,6 +96,20 @@ func (s *CloudService) ResolveDeviceSync(dev *models.Device) EffectiveSyncResolu
 			res.Profile = &prof
 		}
 	}
+
+	switch dev.SyncMode {
+	case SyncModeManaged, SyncModeMonitorOnly:
+		res.EffectiveSyncMode = dev.SyncMode
+	default:
+		if group != nil && (group.SyncMode == SyncModeManaged || group.SyncMode == SyncModeMonitorOnly) {
+			res.EffectiveSyncMode = group.SyncMode
+		} else if res.Profile != nil {
+			res.EffectiveSyncMode = SyncModeManaged
+		} else {
+			res.EffectiveSyncMode = SyncModeMonitorOnly
+		}
+	}
+
 	return res
 }
 

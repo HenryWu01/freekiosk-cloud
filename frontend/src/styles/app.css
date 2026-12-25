@@ -838,6 +838,10 @@ select:disabled {
   grid-template-columns: repeat(3, auto);
 }
 
+.segmented-control--quad {
+  grid-template-columns: repeat(4, auto);
+}
+
 .segmented-control__item {
   appearance: none;
   border: 0;
@@ -1398,12 +1402,17 @@ select:disabled {
   padding: 0.75rem;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-hairline);
+  max-width: 100%;
+  display: grid;
+  place-items: center;
 }
 
 .qr-image-frame img {
   display: block;
-  width: min(260px, 100%);
+  width: 260px;
+  max-width: 100%;
   height: auto;
+  aspect-ratio: 1 / 1;
 }
 
 .qr-meta {
@@ -1715,9 +1724,242 @@ dialog::backdrop {
 
 .meta-bar {
   display: flex;
-  gap: 1.25rem;
+  align-items: center;
+  gap: 0.75rem 1.25rem;
   font-size: 0.8125rem;
   color: var(--ink-muted);
+  flex-wrap: wrap;
+}
+
+.meta-bar--between {
+  justify-content: space-between;
+}
+
+.sync-status-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  flex-wrap: wrap;
+}
+
+.inline-remediate-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  margin-left: 0.2rem;
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+  border: 1px solid #f2b4b4;
+  background: var(--status-error-bg);
+  color: var(--status-error);
+  font: inherit;
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.inline-remediate-btn:hover {
+  background: #fde3e3;
+}
+
+/* ============================================================================
+   Drift Alert Banner, Field Diff Table & Native <details> Revision Accordion
+   ============================================================================ */
+
+.drift-banner {
+  border: 1px solid #f4c2c2;
+  background: #fff7f7;
+  border-radius: var(--radius-sm);
+  padding: 0.9rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.drift-banner__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.drift-banner__head strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.875rem;
+  color: var(--status-error);
+}
+
+.drift-banner__head p {
+  margin: 0.25rem 0 0;
+  font-size: 0.8125rem;
+  color: #7b2c2c;
+}
+
+.diff-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+}
+
+.diff-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.78125rem;
+  text-align: left;
+}
+
+.diff-table thead th {
+  background: #f3f7fd;
+  color: var(--ink-muted);
+  font-weight: 600;
+  padding: 0.45rem 0.7rem;
+  border-bottom: 1px solid var(--border-hairline);
+  white-space: nowrap;
+}
+
+.diff-table tbody td {
+  padding: 0.45rem 0.7rem;
+  border-bottom: 1px solid var(--border-hairline);
+  vertical-align: top;
+  word-break: break-all;
+}
+
+.diff-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.diff-path {
+  color: var(--brand-blue-deep);
+  font-weight: 600;
+}
+
+.diff-val {
+  display: inline-block;
+  padding: 0.1rem 0.4rem;
+  border-radius: 4px;
+  font-size: 0.75rem;
+}
+
+.diff-val--before {
+  background: var(--status-error-bg);
+  color: var(--status-error);
+}
+
+.diff-val--after,
+.diff-val--expected {
+  background: #e7f7f1;
+  color: #0b7a53;
+}
+
+.revision-accordion {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.revision-details {
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+}
+
+.revision-details[open] {
+  border-color: var(--border-strong);
+}
+
+.revision-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  padding: 0.65rem 0.85rem;
+  cursor: pointer;
+  flex-wrap: wrap;
+}
+
+.revision-summary::-webkit-details-marker {
+  display: none;
+}
+
+.revision-summary::before {
+  content: '';
+  inline-size: 0.95rem;
+  block-size: 0.95rem;
+  flex-shrink: 0;
+  background-color: var(--brand-blue-deep);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E")
+    no-repeat center / contain;
+  rotate: -90deg;
+}
+
+.revision-details[open] > .revision-summary::before {
+  rotate: 0deg;
+}
+
+.revision-summary__main {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.revision-summary__title {
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.revision-summary__meta {
+  font-size: 0.75rem;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.revision-details::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+
+.revision-details:not([open])::details-content {
+  block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .revision-summary::before {
+    transition: rotate 0.2s ease;
+  }
+
+  .revision-details::details-content {
+    transition: block-size, content-visibility, display;
+    transition-duration: 0.24s;
+    transition-timing-function: ease-in-out;
+    transition-behavior: allow-discrete;
+  }
+}
+
+.revision-body {
+  padding: 0 0.85rem 0.85rem;
+  border-top: 1px dashed var(--border-hairline);
+  padding-top: 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.revision-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
   flex-wrap: wrap;
 }
 
@@ -1932,5 +2174,9 @@ dialog::backdrop {
   .topbar,
   .workspace__main {
     padding-inline: 1rem;
+  }
+
+  .segmented-control--quad {
+    grid-template-columns: repeat(2, 1fr);
   }
 }

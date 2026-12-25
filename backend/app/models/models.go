@@ -39,19 +39,20 @@ type ConfigProfile struct {
 }
 
 // DeviceGroup organizes kiosks by site/floor/line for bulk OTA, bulk commands, and shared ConfigProfile binding.
-// SyncMode defaults to "monitor_only" (sync_action: "none", preserving ADB/local settings) or "managed" (auto-apply profile).
+// SyncMode defaults to "managed" (official Cloud behavior: auto-apply bound Profile & remediate local drift)
+// or "monitor_only" (sync_action: "none").
 type DeviceGroup struct {
 	ID          string    `gorm:"primaryKey;size:64" json:"id"`
 	Name        string    `gorm:"size:128;not null" json:"name"`
 	Description string    `gorm:"size:512;not null;default:''" json:"description"`
 	ProfileID   *string   `gorm:"index;size:64" json:"profile_id"`
-	SyncMode    string    `gorm:"size:32;not null;default:'monitor_only'" json:"sync_mode"`
+	SyncMode    string    `gorm:"size:32;not null;default:'managed'" json:"sync_mode"`
 	CreatedAt   time.Time `json:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 // Device represents an enrolled FreeKiosk tablet/TV.
-// SyncMode: "inherit" (inherits Group SyncMode, or "monitor_only" if ungrouped), "monitor_only", or "managed".
+// SyncMode: "inherit" (inherits Group SyncMode; or "managed" if a profile is directly bound), "managed", or "monitor_only".
 type Device struct {
 	DeviceID                  string     `gorm:"primaryKey;size:64" json:"device_id"`
 	Name                      string     `gorm:"size:128;not null;default:''" json:"name"`
@@ -62,6 +63,11 @@ type Device struct {
 	AppliedProfileVersion     int        `gorm:"not null;default:0" json:"applied_profile_version"`
 	PendingProfileID          string     `gorm:"size:64;not null;default:''" json:"-"`
 	PendingProfileVersion     int        `gorm:"not null;default:0" json:"-"`
+	ConfigDrifted             bool       `gorm:"not null;default:false" json:"config_drifted"`
+	DriftCount                int        `gorm:"not null;default:0" json:"drift_count"`
+	DriftSummaryJSON          string     `gorm:"type:text;not null;default:'[]'" json:"-"`
+	LastConfigHash            string     `gorm:"size:64;not null;default:''" json:"-"`
+	DriftRemediationAttempts  int        `gorm:"not null;default:0" json:"-"`
 	LastOnlineState           string     `gorm:"size:16;not null;default:'online'" json:"-"`
 	APIKeyHash                string     `gorm:"uniqueIndex;size:64;not null" json:"-"`
 	DeviceInfoJSON            string     `gorm:"type:text;not null;default:'{}'" json:"-"`
@@ -128,6 +134,20 @@ type ConfigPush struct {
 	CompletedAt   *time.Time `json:"completed_at"`
 }
 
+// ConfigRevision records deduplicated historical snapshots of a device's configuration
+// along with field-level diffs for inspection and one-click rollback.
+type ConfigRevision struct {
+	ID            uint      `gorm:"primaryKey;autoIncrement" json:"id"`
+	DeviceID      string    `gorm:"index:idx_cfgrev_dev;size:64;not null" json:"device_id"`
+	CreatedAt     time.Time `gorm:"index;not null" json:"created_at"`
+	Source        string    `gorm:"size:32;not null" json:"source"`
+	ConfigVersion int       `gorm:"not null;default:0" json:"config_version"`
+	ConfigHash    string    `gorm:"size:64;not null" json:"config_hash"`
+	ConfigJSON    string    `gorm:"type:text;not null" json:"-"`
+	DiffJSON      string    `gorm:"type:text;not null;default:'[]'" json:"-"`
+	Summary       string    `gorm:"size:255;not null" json:"summary"`
+}
+
 // TelemetrySnapshot records periodic historical telemetry samples for diagnosing battery/network/storage issues.
 type TelemetrySnapshot struct {
 	ID              uint      `gorm:"primaryKey;autoIncrement" json:"id"`
@@ -192,6 +212,7 @@ func AutoMigrate(db *gorm.DB) error {
 		&ApkUpdate{},
 		&DeviceCommand{},
 		&ConfigPush{},
+		&ConfigRevision{},
 		&TelemetrySnapshot{},
 		&AuditLog{},
 		&AlertChannel{},

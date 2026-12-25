@@ -98,7 +98,7 @@ func main() {
 		fmt.Printf("Admin Console:  not built yet (run `npm run dev` or `npm run build` in ../frontend)\n")
 	}
 	fmt.Printf("Admin token:    %s\n", srv.Service.AdminToken)
-	fmt.Printf("Config sync:    sync_action = \"none\" (local / ADB settings preserved)\n")
+	fmt.Printf("Config sync:    cloud-authoritative managed mode (automatic drift detection & remediation)\n")
 	if !strings.HasPrefix(strings.ToLower(displayBase), "https://") {
 		fmt.Println("")
 		fmt.Println("NOTE: FreeKiosk ManagedAppInstaller requires HTTPS for APK downloads.")

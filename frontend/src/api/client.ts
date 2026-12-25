@@ -5,6 +5,7 @@ import type {
   AlertsOverviewResponse,
   APKInfo,
   AuditLogItem,
+  ConfigRevisionsResponse,
   DeviceConfigResponse,
   DeviceSummary,
   EnrollmentToken,
@@ -101,6 +102,50 @@ export class CloudApiClient {
     const qs = revealSecrets ? '?reveal_secrets=1' : '';
     return this.requestJSON<DeviceConfigResponse>(
       `/admin/devices/${encodeURIComponent(deviceId)}/config${qs}`,
+    );
+  }
+
+  getDeviceConfigRevisions(deviceId: string): Promise<ConfigRevisionsResponse> {
+    return this.requestJSON<ConfigRevisionsResponse>(
+      `/admin/devices/${encodeURIComponent(deviceId)}/config/revisions`,
+    );
+  }
+
+  rollbackDeviceConfigRevision(
+    deviceId: string,
+    revisionId: number,
+  ): Promise<{ status: string; config_version: number; revision_id: number }> {
+    return this.requestJSON(
+      `/admin/devices/${encodeURIComponent(deviceId)}/config/revisions/${revisionId}/rollback`,
+      { method: 'POST' },
+    );
+  }
+
+  remediateDeviceDrift(
+    deviceId: string,
+  ): Promise<{ status: string; config_version: number }> {
+    return this.requestJSON(
+      `/admin/devices/${encodeURIComponent(deviceId)}/remediate-drift`,
+      { method: 'POST' },
+    );
+  }
+
+  saveDeviceAsProfile(
+    deviceId: string,
+    payload: {
+      name?: string;
+      description?: string;
+      include_sensitive_config?: boolean;
+      bind_to_device?: boolean;
+    },
+  ): Promise<ProfileSummary & { bound_to_device: boolean }> {
+    return this.requestJSON(
+      `/admin/devices/${encodeURIComponent(deviceId)}/save-as-profile`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
     );
   }
 

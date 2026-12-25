@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Bell,
+  CopyPlus,
   Eye,
   EyeOff,
   FolderKanban,
@@ -11,6 +12,7 @@ import {
   Package,
   RefreshCw,
   Rocket,
+  RotateCcw,
   ShieldCheck,
   Terminal,
   TriangleAlert,
@@ -45,6 +47,7 @@ import {
   type AlertRules,
   type AlertsOverviewResponse,
   type AuditLogItem,
+  type ConfigRevisionItem,
   type DeviceConfigResponse,
   type DeviceSummary,
   type EnrollmentToken,
@@ -89,6 +92,24 @@ const DEFAULT_ALERT_RULES: AlertRules = {
   cooldown_minutes: 15,
 };
 
+const REVISION_SOURCE_META: Record<string, { label: string; cls: string }> = {
+  device_heartbeat: { label: '设备本地变更', cls: 'status-badge--warn' },
+  profile_sync: { label: '模板同步', cls: 'status-badge--blue' },
+  drift_remediation: { label: '漂移纠偏', cls: 'status-badge--error' },
+  rollback: { label: '配置回滚', cls: 'status-badge--online' },
+  config_push: { label: '单次推送', cls: 'status-badge--blue' },
+  sensitive_push: { label: '敏感凭据下发', cls: 'status-badge--blue' },
+};
+
+function formatDiffVal(val: unknown): string {
+  if (val === undefined) return '（未设置）';
+  if (val === null) return 'null';
+  if (typeof val === 'string') return val === '' ? '""' : val;
+  if (typeof val === 'boolean' || typeof val === 'number') return String(val);
+  const raw = JSON.stringify(val);
+  return raw.length > 140 ? `${raw.slice(0, 137)}...` : raw;
+}
+
 export function App() {
   const [adminToken, setAdminToken] = useState<string>(
     () => sessionStorage.getItem(STORAGE_TOKEN_KEY) || '',
@@ -128,8 +149,9 @@ export function App() {
   const [telemetryLoading, setTelemetryLoading] = useState<boolean>(false);
   const [configModalDevice, setConfigModalDevice] = useState<DeviceSummary | null>(null);
   const [configData, setConfigData] = useState<DeviceConfigResponse | null>(null);
+  const [configRevisions, setConfigRevisions] = useState<ConfigRevisionItem[]>([]);
   const [configLoading, setConfigLoading] = useState<boolean>(false);
-  const [configTab, setConfigTab] = useState<'readonly' | 'sensitive' | 'push'>('readonly');
+  const [configTab, setConfigTab] = useState<'readonly' | 'history' | 'sensitive' | 'push'>('readonly');
   const [revealSecrets, setRevealSecrets] = useState<boolean>(false);
   const [configEditorText, setConfigEditorText] = useState<string>('');
   const [sensPin, setSensPin] = useState<string>('');
@@ -137,6 +159,10 @@ export function App() {
   const [sensRestKey, setSensRestKey] = useState<string>('');
   const [sensBasicPwd, setSensBasicPwd] = useState<string>('');
   const [showSensInputs, setShowSensInputs] = useState<boolean>(false);
+  const [saveProfileOpen, setSaveProfileOpen] = useState<boolean>(false);
+  const [saveProfileName, setSaveProfileName] = useState<string>('');
+  const [saveProfileIncludeSecrets, setSaveProfileIncludeSecrets] = useState<boolean>(false);
+  const [saveProfileBind, setSaveProfileBind] = useState<boolean>(true);
 
   const [screenshotModalDevice, setScreenshotModalDevice] = useState<DeviceSummary | null>(null);
   const [screenshotUrl, setScreenshotUrl] = useState<string | null>(null);
@@ -600,6 +626,7 @@ export function App() {
     if (!client) return;
     setConfigModalDevice(device);
     setConfigData(null);
+    setConfigRevisions([]);
     setConfigTab('readonly');
     setRevealSecrets(false);
     setSensPin('');
@@ -607,10 +634,21 @@ export function App() {
     setSensRestKey('');
     setSensBasicPwd('');
     setShowSensInputs(false);
+    setSaveProfileOpen(false);
+    setSaveProfileName(`${getDeviceDisplayName(device)} 标准模板`);
+    setSaveProfileIncludeSecrets(false);
+    setSaveProfileBind(true);
     setConfigLoading(true);
     try {
-      const res = await client.getDeviceConfig(device.device_id, false);
+      const [res, revRes] = await Promise.all([
+        client.getDeviceConfig(device.device_id, false),
+        client.getDeviceConfigRevisions(device.device_id).catch(() => ({
+          device_id: device.device_id,
+          revisions: [],
+        })),
+      ]);
       setConfigData(res);
+      setConfigRevisions(revRes.revisions || []);
       setConfigEditorText(JSON.stringify(res.config ?? {}, null, 2));
     } catch (err) {
       setConfigModalDevice(null);
@@ -618,6 +656,76 @@ export function App() {
     } finally {
       setConfigLoading(false);
     }
+  };
+
+  const handleRemediateDrift = async (device: DeviceSummary) => {
+    if (!client) return;
+    setBusyAction('remediate-drift');
+    try {
+      const res = await client.remediateDeviceDrift(device.device_id);
+      setConfigModalDevice(null);
+      pushToast(
+        `已为 ${getDeviceDisplayName(device)} 排队强制纠偏（v${res.config_version}），下次心跳将恢复模板配置`,
+        'success',
+      );
+      await loadOverview(client, { silent: true });
+    } catch (err) {
+      setConfigModalDevice(null);
+      pushToast(err instanceof Error ? err.message : '强制纠偏失败', 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSaveDeviceAsProfile = async (
+    deviceId: string,
+    payload: {
+      name: string;
+      description?: string;
+      include_sensitive_config: boolean;
+      bind_to_device: boolean;
+    },
+  ) => {
+    if (!client) return;
+    setBusyAction('fleet');
+    try {
+      const created = await client.saveDeviceAsProfile(deviceId, payload);
+      setConfigModalDevice(null);
+      setSaveProfileOpen(false);
+      pushToast(
+        `已生成配置模板「${created.name}」${created.bound_to_device ? '，并立即启用云端托管与漂移保护' : ''}`,
+        'success',
+      );
+      await loadOverview(client, { silent: true });
+    } catch (err) {
+      setConfigModalDevice(null);
+      pushToast(err instanceof Error ? err.message : '反向生成模板失败', 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRequestRollbackRevision = (
+    device: DeviceSummary,
+    rev: ConfigRevisionItem,
+  ) => {
+    if (!client) return;
+    setConfigModalDevice(null);
+    setConfirmState({
+      title: '确认回滚设备配置',
+      message: `确定将设备 ${getDeviceDisplayName(device)} 回滚到历史快照 #${rev.id}（v${rev.config_version} · ${formatClock(rev.created_at)}）吗？设备将在下次心跳应用该版本。`,
+      confirmLabel: '确认回滚',
+      danger: false,
+      onConfirm: async () => {
+        const res = await client.rollbackDeviceConfigRevision(device.device_id, rev.id);
+        setConfirmState(null);
+        pushToast(
+          `已排队回滚至快照 #${rev.id}（目标配置 v${res.config_version}），等待设备下次心跳生效`,
+          'success',
+        );
+        await loadOverview(client, { silent: true });
+      },
+    });
   };
 
   const handleToggleRevealSecrets = async () => {
@@ -892,6 +1000,7 @@ export function App() {
   const activeDevices = devices.filter((d) => !d.unenrolled_at);
   const onlineCount = activeDevices.filter((d) => d.online).length;
   const managedCount = activeDevices.filter((d) => d.effective_sync_mode === 'managed').length;
+  const driftedCount = activeDevices.filter((d) => d.config_drifted).length;
   const pendingTotal = activeDevices.reduce((sum, d) => sum + d.pending_commands, 0);
   const apks = overview?.apks ?? [];
   const tokens = overview?.tokens ?? [];
@@ -1004,14 +1113,16 @@ export function App() {
             </strong>
           </div>
           <div className="ledger-cell ledger-cell--accent">
-            <span className="ledger-cell__label">配置同步策略</span>
+            <span className="ledger-cell__label">云端托管与漂移</span>
             <strong className="ledger-cell__value">
               <code>{groups.length} 分组 · {profiles.length} 模板</code>
               <span className="ledger-cell__sub">
                 {' '}
-                {managedCount > 0
-                  ? `${managedCount} 台云端托管 / ${activeDevices.length - managedCount} 台保留 ADB`
-                  : '默认 sync_action: none 保留 ADB'}
+                {driftedCount > 0
+                  ? `${managedCount} 台托管 · ${driftedCount} 台配置漂移`
+                  : managedCount > 0
+                    ? `${managedCount} 台托管 · 配置全部一致`
+                    : `${activeDevices.length} 台未绑定模板`}
               </span>
             </strong>
           </div>
@@ -1049,6 +1160,7 @@ export function App() {
                   onEditDevice={handleOpenEditDevice}
                   onInspectTelemetry={handleOpenTelemetry}
                   onInspectConfig={handleInspectConfig}
+                  onRemediateDrift={(dev) => void handleRemediateDrift(dev)}
                   onViewScreenshot={handleViewScreenshot}
                   onRequestScreenshot={handleRequestScreenshot}
                   onForceUnenroll={handleForceUnenroll}
@@ -1083,6 +1195,7 @@ export function App() {
 
           {section === 'groups' ? (
             <GroupsProfilesPanel
+              devices={devices}
               groups={groups}
               profiles={profiles}
               busy={busyAction === 'fleet'}
@@ -1092,6 +1205,7 @@ export function App() {
               onCreateProfile={handleCreateProfile}
               onUpdateProfile={handleUpdateProfile}
               onDeleteProfile={handleDeleteProfile}
+              onSaveDeviceAsProfile={handleSaveDeviceAsProfile}
               onTargetGroupOta={(gid) => {
                 setPreselectedOtaTarget(`group:${gid}`);
                 setSection('ota');
@@ -1283,7 +1397,7 @@ export function App() {
               <option value="">不分配分组</option>
               {groups.map((g) => (
                 <option key={g.id} value={g.id}>
-                  {g.name} ({g.sync_mode === 'managed' ? '云端托管' : '保留 ADB'})
+                  {g.name} ({g.sync_mode === 'managed' ? '云端托管' : '仅监控'})
                 </option>
               ))}
             </select>
@@ -1292,7 +1406,7 @@ export function App() {
           <div className="field">
             <label htmlFor="ed-sync">设备级配置同步策略</label>
             <span id="ed-sync-hint" className="field__hint">
-              选择「仅监控 + OTA」后，即使所在分组开启了托管模式，此设备依然只返回 sync_action=&quot;none&quot;
+              绑定配置模板后默认开启云端托管与漂移自动纠偏；如需暂停配置下发可手动设为「仅监控」
             </span>
             <select
               id="ed-sync"
@@ -1300,9 +1414,9 @@ export function App() {
               onChange={(e) => setEditDevSyncMode(e.target.value as SyncMode)}
               aria-describedby="ed-sync-hint"
             >
-              <option value="inherit">继承分组策略（未分组时默认保留 ADB）</option>
-              <option value="monitor_only">仅监控 + 静默 OTA（强制 sync_action: none，保留 ADB）</option>
-              <option value="managed">云端托管配置（强制 sync_action: apply，自动同步模板）</option>
+              <option value="inherit">自动继承（绑定模板或所在分组托管时自动启用漂移保护）</option>
+              <option value="managed">云端托管 + 漂移自动纠偏（强制 sync_action: apply）</option>
+              <option value="monitor_only">仅监控 + 静默 OTA（强制 sync_action: none，关闭配置同步）</option>
             </select>
           </div>
 
@@ -1522,20 +1636,20 @@ export function App() {
           : null}
       </ModalDialog>
 
-      {/* Device Config Inspection & Encrypted Sensitive Config Modal */}
+      {/* Device Config Inspection, Drift Diff, Revision History & Encrypted Secrets Modal */}
       <ModalDialog
         open={Boolean(configModalDevice)}
         wide
         title={
           configModalDevice
-            ? `设备配置与加密凭据 · ${configModalDevice.telemetry?.system?.model || configModalDevice.device_info?.model || configModalDevice.device_id.slice(0, 8)}`
-            : '设备配置与加密凭据'
+            ? `设备配置、漂移与历史 · ${getDeviceDisplayName(configModalDevice)}`
+            : '设备配置、漂移与历史'
         }
-        subtitle="普通配置与敏感凭据（AES-256-GCM 静态加密）默认仅做只读备份；如需单次远程修改，请切换下方页签。"
+        subtitle="支持查看漂移差异与强制纠偏、将当前配置一键反向另存为模板、浏览字段级变更历史并一键回滚。"
         onClose={() => setConfigModalDevice(null)}
         footer={
           <div className="modal-footer-row">
-            <div className="segmented-control segmented-control--triple" role="tablist" aria-label="配置模式">
+            <div className="segmented-control segmented-control--quad" role="tablist" aria-label="配置模式">
               <button
                 type="button"
                 role="tab"
@@ -1543,7 +1657,17 @@ export function App() {
                 className={configTab === 'readonly' ? 'segmented-control__item is-active' : 'segmented-control__item'}
                 onClick={() => setConfigTab('readonly')}
               >
-                只读快照
+                快照与漂移{configData?.config_drifted ? ` (${configData.drift_count})` : ''}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={configTab === 'history'}
+                className={configTab === 'history' ? 'segmented-control__item is-active' : 'segmented-control__item'}
+                disabled={configLoading}
+                onClick={() => setConfigTab('history')}
+              >
+                变更历史 ({configRevisions.length})
               </button>
               <button
                 type="button"
@@ -1599,7 +1723,102 @@ export function App() {
         }
       >
         {configLoading ? (
-          <p className="cell-sub">正在读取设备配置快照...</p>
+          <p className="cell-sub">正在读取设备配置快照与变更历史...</p>
+        ) : configTab === 'history' ? (
+          <div className="section-stack">
+            <div className="inline-callout">
+              <span>
+                每次设备配置发生变化（本地修改、模板同步、自动纠偏或回滚）都会自动去重归档，最多保留最近 50 条快照。展开任意节点查看字段级变更 Diff。
+              </span>
+            </div>
+
+            {configRevisions.length === 0 ? (
+              <div className="empty-state empty-state--compact">
+                <History size={22} aria-hidden="true" />
+                <p>暂无配置历史快照，设备完成首次带配置心跳后会自动生成基线。</p>
+              </div>
+            ) : (
+              <div className="revision-accordion">
+                {configRevisions.map((rev, idx) => {
+                  const meta = REVISION_SOURCE_META[rev.source] ?? {
+                    label: rev.source,
+                    cls: 'status-badge--muted',
+                  };
+                  const isCurrent = idx === 0;
+                  return (
+                    <details
+                      key={rev.id}
+                      className="revision-details"
+                      open={idx === 0}
+                    >
+                      <summary className="revision-summary">
+                        <span className="revision-summary__main">
+                          <code className="mono-chip">#{rev.id} · v{rev.config_version}</code>
+                          <span className={`status-badge ${meta.cls}`}>{meta.label}</span>
+                          {isCurrent ? (
+                            <span className="status-badge status-badge--online">当前生效</span>
+                          ) : null}
+                          <span className="revision-summary__title">{rev.summary}</span>
+                        </span>
+                        <span className="revision-summary__meta tabular">
+                          {rev.diff.length > 0 ? `${rev.diff.length} 项字段变更` : '初始基线'} · {formatClock(rev.created_at)}
+                        </span>
+                      </summary>
+                      <div className="revision-body">
+                        {rev.diff.length > 0 ? (
+                          <div className="diff-table-wrap">
+                            <table className="diff-table">
+                              <thead>
+                                <tr>
+                                  <th scope="col">配置字段路径</th>
+                                  <th scope="col">变更前</th>
+                                  <th scope="col">变更后</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {rev.diff.map((entry) => (
+                                  <tr key={entry.path}>
+                                    <td>
+                                      <code className="diff-path">{entry.path}</code>
+                                    </td>
+                                    <td>
+                                      <code className="diff-val diff-val--before">
+                                        {formatDiffVal(entry.before)}
+                                      </code>
+                                    </td>
+                                    <td>
+                                      <code className="diff-val diff-val--after">
+                                        {formatDiffVal(entry.after)}
+                                      </code>
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        ) : (
+                          <p className="cell-sub">这是该设备的初始配置基线快照，无前序差异。</p>
+                        )}
+                        <div className="revision-footer">
+                          <code className="mono-chip">SHA-256: {rev.config_hash.slice(0, 12)}</code>
+                          {!isCurrent && configModalDevice && !configModalDevice.unenrolled_at ? (
+                            <button
+                              type="button"
+                              className="btn btn--secondary btn--sm"
+                              onClick={() => handleRequestRollbackRevision(configModalDevice, rev)}
+                            >
+                              <RotateCcw size={13} aria-hidden="true" />
+                              一键回滚到此版本
+                            </button>
+                          ) : null}
+                        </div>
+                      </div>
+                    </details>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         ) : configTab === 'sensitive' ? (
           <div className="section-stack">
             <div className="inline-callout">
@@ -1703,13 +1922,141 @@ export function App() {
           </div>
         ) : (
           <div className="section-stack">
-            <div className="meta-bar">
-              <span>配置版本：v{configData?.config_version ?? 0}</span>
-              <span>上报时间：{formatClock(configData?.config_updated_at)}</span>
-              {configData?.has_pending_sensitive_config ? (
-                <span className="status-badge status-badge--blue">有待下发的加密凭据</span>
+            <div className="meta-bar meta-bar--between">
+              <div className="meta-bar">
+                <span>配置版本：v{configData?.config_version ?? 0}</span>
+                <span>上报时间：{formatClock(configData?.config_updated_at)}</span>
+                {configData?.effective_profile_name ? (
+                  <span className="status-badge status-badge--blue">
+                    托管模板：{configData.effective_profile_name} (v{configData.effective_profile_version})
+                  </span>
+                ) : (
+                  <span className="status-badge status-badge--muted">未绑定模板</span>
+                )}
+                {configData?.has_pending_sensitive_config ? (
+                  <span className="status-badge status-badge--blue">有待下发的加密凭据</span>
+                ) : null}
+              </div>
+              {configData?.config && configModalDevice ? (
+                <button
+                  type="button"
+                  className="btn btn--secondary btn--sm"
+                  onClick={() => setSaveProfileOpen((v) => !v)}
+                >
+                  <CopyPlus size={14} aria-hidden="true" />
+                  {saveProfileOpen ? '收起保存表单' : '另存为配置模板'}
+                </button>
               ) : null}
             </div>
+
+            {saveProfileOpen && configModalDevice ? (
+              <div className="telemetry-card">
+                <h3>从当前设备配置反向生成模板</h3>
+                <div className="stack-form">
+                  <div className="field">
+                    <label htmlFor="modal-save-prof-name">新模板名称</label>
+                    <input
+                      id="modal-save-prof-name"
+                      type="text"
+                      maxLength={120}
+                      value={saveProfileName}
+                      onChange={(e) => setSaveProfileName(e.target.value)}
+                      placeholder="例如：实验室联想平板标准模板"
+                    />
+                  </div>
+                  <div className="checkbox-grid">
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={saveProfileBind}
+                        onChange={(e) => setSaveProfileBind(e.target.checked)}
+                      />
+                      <span>创建后立即绑定此设备并启用「云端托管 + 漂移保护」</span>
+                    </label>
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={saveProfileIncludeSecrets}
+                        onChange={(e) => setSaveProfileIncludeSecrets(e.target.checked)}
+                      />
+                      <span>同时复制加密敏感凭据（MQTT / REST Key）</span>
+                    </label>
+                  </div>
+                  <div className="form-actions">
+                    <button
+                      type="button"
+                      className="btn btn--primary btn--sm"
+                      disabled={busyAction === 'fleet'}
+                      onClick={() =>
+                        void handleSaveDeviceAsProfile(configModalDevice.device_id, {
+                          name: saveProfileName.trim(),
+                          include_sensitive_config: saveProfileIncludeSecrets,
+                          bind_to_device: saveProfileBind,
+                        })
+                      }
+                    >
+                      {busyAction === 'fleet' ? '正在生成...' : '确认另存为配置模板'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : null}
+
+            {configData?.config_drifted && (configData.drift_items?.length ?? 0) > 0 ? (
+              <div className="drift-banner" role="alert">
+                <div className="drift-banner__head">
+                  <div>
+                    <strong>
+                      <TriangleAlert size={15} aria-hidden="true" /> 检测到配置漂移（{configData.drift_count} 项差异）
+                    </strong>
+                    <p>
+                      平板当前本地配置与托管模板「{configData.effective_profile_name}」不一致。云端托管模式会在心跳时自动纠偏，您也可手动立即强制恢复。
+                    </p>
+                  </div>
+                  {configModalDevice && !configModalDevice.unenrolled_at ? (
+                    <button
+                      type="button"
+                      className="btn btn--danger btn--sm"
+                      disabled={busyAction === 'remediate-drift'}
+                      onClick={() => void handleRemediateDrift(configModalDevice)}
+                    >
+                      <RotateCcw size={13} aria-hidden="true" />
+                      {busyAction === 'remediate-drift' ? '正在排队...' : '立即强制纠偏'}
+                    </button>
+                  ) : null}
+                </div>
+                <div className="diff-table-wrap">
+                  <table className="diff-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">漂移字段路径</th>
+                        <th scope="col">模板期望值</th>
+                        <th scope="col">设备当前值</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {configData.drift_items?.map((item) => (
+                        <tr key={item.path}>
+                          <td>
+                            <code className="diff-path">{item.path}</code>
+                          </td>
+                          <td>
+                            <code className="diff-val diff-val--expected">
+                              {formatDiffVal(item.expected)}
+                            </code>
+                          </td>
+                          <td>
+                            <code className="diff-val diff-val--before">
+                              {formatDiffVal(item.actual)}
+                            </code>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ) : null}
 
             <div className="telemetry-card">
               <div className="secret-head">

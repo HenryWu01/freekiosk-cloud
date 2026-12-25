@@ -92,11 +92,14 @@ type DeviceSummary struct {
 	EffectiveProfileName      string         `json:"effective_profile_name"`
 	EffectiveProfileVersion   int            `json:"effective_profile_version"`
 	ProfileSource             string         `json:"profile_source"`
-	SyncMode                  string         `json:"sync_mode"`
-	EffectiveSyncMode         string         `json:"effective_sync_mode"`
-	AppliedProfileID          string         `json:"applied_profile_id"`
-	AppliedProfileVersion     int            `json:"applied_profile_version"`
-	CreatedAt                 string         `json:"created_at"`
+	SyncMode                  string            `json:"sync_mode"`
+	EffectiveSyncMode         string            `json:"effective_sync_mode"`
+	AppliedProfileID          string            `json:"applied_profile_id"`
+	AppliedProfileVersion     int               `json:"applied_profile_version"`
+	ConfigDrifted             bool              `json:"config_drifted"`
+	DriftCount                int               `json:"drift_count"`
+	DriftItems                []ConfigDiffEntry `json:"drift_items"`
+	CreatedAt                 string            `json:"created_at"`
 	LastSeenAt                *string        `json:"last_seen_at"`
 	Online                    bool           `json:"online"`
 	UnenrolledAt              *string        `json:"unenrolled_at"`
@@ -404,6 +407,11 @@ func (s *CloudService) SanitizeDeviceForAdmin(dev *models.Device) DeviceSummary 
 		syncMode = SyncModeInherit
 	}
 
+	driftItems := make([]ConfigDiffEntry, 0)
+	if strings.TrimSpace(dev.DriftSummaryJSON) != "" {
+		_ = json.Unmarshal([]byte(dev.DriftSummaryJSON), &driftItems)
+	}
+
 	_, screenshotErr := os.Stat(s.ScreenshotPath(dev.DeviceID))
 	return DeviceSummary{
 		DeviceID:                  dev.DeviceID,
@@ -419,6 +427,9 @@ func (s *CloudService) SanitizeDeviceForAdmin(dev *models.Device) DeviceSummary 
 		EffectiveSyncMode:         resolved.EffectiveSyncMode,
 		AppliedProfileID:          dev.AppliedProfileID,
 		AppliedProfileVersion:     dev.AppliedProfileVersion,
+		ConfigDrifted:             dev.ConfigDrifted,
+		DriftCount:                dev.DriftCount,
+		DriftItems:                driftItems,
 		CreatedAt:                 FormatTime(dev.CreatedAt),
 		LastSeenAt:                lastSeenStr,
 		Online:                    online,

@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -243,6 +244,18 @@ func GetDeviceConfig(r *web.Request) *web.Response {
 		revealed = decrypted
 	}
 
+	resolved := svc.ResolveDeviceSync(&dev)
+	effProfName := ""
+	effProfVer := 0
+	if resolved.Profile != nil {
+		effProfName = resolved.Profile.Name
+		effProfVer = resolved.Profile.Version
+	}
+	driftItems := make([]services.ConfigDiffEntry, 0)
+	if strings.TrimSpace(dev.DriftSummaryJSON) != "" {
+		_ = json.Unmarshal([]byte(dev.DriftSummaryJSON), &driftItems)
+	}
+
 	return jsonRes(http.StatusOK, map[string]any{
 		"device_id":                    dev.DeviceID,
 		"config_version":               dev.ConfigVersion,
@@ -250,6 +263,12 @@ func GetDeviceConfig(r *web.Request) *web.Response {
 		"config":                       services.DecodeJSONAny(dev.ConfigJSON),
 		"has_pending_config":           dev.PendingConfigJSON != "",
 		"has_pending_sensitive_config": dev.PendingSensitiveConfigEnc != "",
+		"effective_sync_mode":          resolved.EffectiveSyncMode,
+		"effective_profile_name":       effProfName,
+		"effective_profile_version":    effProfVer,
+		"config_drifted":               dev.ConfigDrifted,
+		"drift_count":                  dev.DriftCount,
+		"drift_items":                  driftItems,
 		"sensitive_config_summary":     summary,
 		"sensitive_config":             revealed,
 	})
@@ -391,6 +410,7 @@ func DeleteDevice(r *web.Request) *web.Response {
 		tx.Delete(&models.ApkUpdate{}, "device_id = ?", deviceID)
 		tx.Delete(&models.DeviceCommand{}, "device_id = ?", deviceID)
 		tx.Delete(&models.ConfigPush{}, "device_id = ?", deviceID)
+		tx.Delete(&models.ConfigRevision{}, "device_id = ?", deviceID)
 		tx.Delete(&models.TelemetrySnapshot{}, "device_id = ?", deviceID)
 		tx.Delete(&models.Device{}, "device_id = ?", deviceID)
 		return nil

@@ -11,11 +11,13 @@ import {
   Monitor,
   Plane,
   Plug,
+  RotateCcw,
   ShieldCheck,
   Signal,
   Sliders,
   Smartphone,
   Trash2,
+  TriangleAlert,
   Tv,
   Unlink,
   Wifi,
@@ -34,6 +36,7 @@ interface DevicesTableProps {
   onEditDevice: (device: DeviceSummary) => void;
   onInspectTelemetry: (device: DeviceSummary) => void;
   onInspectConfig: (device: DeviceSummary) => void;
+  onRemediateDrift: (device: DeviceSummary) => void;
   onViewScreenshot: (device: DeviceSummary) => void;
   onRequestScreenshot: (device: DeviceSummary) => void;
   onForceUnenroll: (device: DeviceSummary) => void;
@@ -47,6 +50,7 @@ export function DevicesTable({
   onEditDevice,
   onInspectTelemetry,
   onInspectConfig,
+  onRemediateDrift,
   onViewScreenshot,
   onRequestScreenshot,
   onForceUnenroll,
@@ -63,7 +67,7 @@ export function DevicesTable({
         </div>
         <h3>尚未有已注册的平板设备</h3>
         <p>
-          先生成一个注册令牌或零接触 Provisioning QR 码，在平板上完成云端注册，再应用你的 ADB 本地配置或绑定配置模板即可开始管理。
+          先生成一个注册令牌或零接触 Provisioning QR 码，在平板上完成云端注册，即可绑定配置模板开启漂移保护或推送静默 OTA 更新。
         </p>
         <button type="button" className="btn btn--primary" onClick={onGoToTokens}>
           前往生成注册令牌 / QR 码
@@ -248,17 +252,41 @@ export function DevicesTable({
                             Kiosk
                           </span>
                         ) : null}
+                        {dev.config_drifted ? (
+                          <button
+                            type="button"
+                            className="status-badge status-badge--error clickable-badge"
+                            onClick={() => onInspectConfig(dev)}
+                            title="点击查看配置漂移 Diff 并纠偏"
+                          >
+                            <TriangleAlert size={11} aria-hidden="true" />
+                            配置漂移 {dev.drift_count} 项
+                          </button>
+                        ) : null}
                       </div>
                       <div className="cell-sub">
                         {dev.effective_sync_mode === 'managed' ? (
-                          <>
+                          <span className="sync-status-line">
                             <Sliders size={11} aria-hidden="true" /> 云端托管
                             {dev.effective_profile_name
                               ? ` · ${dev.effective_profile_name} (v${dev.effective_profile_version})`
                               : '（未绑模板）'}
-                          </>
+                            {dev.config_drifted && !dev.unenrolled_at ? (
+                              <button
+                                type="button"
+                                className="inline-remediate-btn"
+                                onClick={() => onRemediateDrift(dev)}
+                                title="立即向设备推送模板配置强制纠偏"
+                              >
+                                <RotateCcw size={11} aria-hidden="true" />
+                                立即纠偏
+                              </button>
+                            ) : dev.effective_profile_name ? (
+                              ' · 已同步'
+                            ) : null}
+                          </span>
                         ) : (
-                          `保留 ADB (none) · v${dev.config_version}`
+                          `仅监控 (none) · v${dev.config_version}`
                         )}
                       </div>
                     </td>

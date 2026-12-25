@@ -74,6 +74,29 @@ export interface DeviceTelemetry {
 export type SyncMode = 'inherit' | 'monitor_only' | 'managed';
 export type GroupSyncMode = 'monitor_only' | 'managed';
 
+export interface ConfigDiffEntry {
+  path: string;
+  expected?: unknown;
+  actual?: unknown;
+  before?: unknown;
+  after?: unknown;
+}
+
+export interface ConfigRevisionItem {
+  id: number;
+  created_at: string;
+  source: string;
+  config_version: number;
+  config_hash: string;
+  summary: string;
+  diff: ConfigDiffEntry[];
+}
+
+export interface ConfigRevisionsResponse {
+  device_id: string;
+  revisions: ConfigRevisionItem[];
+}
+
 export interface DeviceSummary {
   device_id: string;
   name: string;
@@ -88,6 +111,9 @@ export interface DeviceSummary {
   effective_sync_mode: GroupSyncMode;
   applied_profile_id: string;
   applied_profile_version: number;
+  config_drifted: boolean;
+  drift_count: number;
+  drift_items: ConfigDiffEntry[];
   created_at: string;
   last_seen_at: string | null;
   online: boolean;
@@ -194,6 +220,12 @@ export interface DeviceConfigResponse {
   config_version: number;
   config_updated_at: string | null;
   config: Record<string, unknown> | null;
+  effective_sync_mode?: GroupSyncMode;
+  effective_profile_name?: string;
+  effective_profile_version?: number;
+  config_drifted?: boolean;
+  drift_count?: number;
+  drift_items?: ConfigDiffEntry[];
   has_pending_config?: boolean;
   has_pending_sensitive_config?: boolean;
   sensitive_config_summary?: SensitiveConfigSummary;

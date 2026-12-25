@@ -50,7 +50,7 @@ func CreateGroup(r *web.Request) *web.Response {
 	}
 	syncMode := strings.TrimSpace(body.SyncMode)
 	if syncMode == "" {
-		syncMode = services.SyncModeMonitorOnly
+		syncMode = services.SyncModeManaged
 	}
 	if err := services.ValidateSyncMode(syncMode, false); err != nil {
 		return jsonErr(http.StatusBadRequest, err.Error())
@@ -298,6 +298,10 @@ func UpdateProfile(r *web.Request) *web.Response {
 	if err := svc.DB.Save(&prof).Error; err != nil {
 		return jsonErr(http.StatusInternalServerError, "Failed to update config profile")
 	}
+	if bumped {
+		// Reset drift remediation retry limits so devices immediately pick up the new profile version
+		_ = svc.DB.Model(&models.Device{}).Update("drift_remediation_attempts", 0).Error
+	}
 	svc.RecordAudit("admin", "profile", "profile.updated", "", fmt.Sprintf("更新配置模板 %s (v%d)", prof.Name, prof.Version), map[string]any{
 		"profile_id": prof.ID,
 		"version":    prof.Version,
@@ -454,6 +458,254 @@ func GetDeviceTelemetryHistory(r *web.Request) *web.Response {
 		"device_id": deviceID,
 		"hours":     hours,
 		"samples":   samples,
+	})
+}
+
+// ============================================================================
+// Config Drift Remediation, Save Device as Profile, Revision Diff & Rollback
+// ============================================================================
+
+// ListDeviceConfigRevisions handles GET /admin/devices/{deviceId}/config/revisions
+func ListDeviceConfigRevisions(r *web.Request) *web.Response {
+	svc := services.From(r)
+	deviceID := r.PathValue("deviceId")
+
+	var rows []models.ConfigRevision
+	svc.DB.Where("device_id = ?", deviceID).Order("id DESC").Limit(services.MaxConfigRevisionsPerDevice).Find(&rows)
+
+	type revDTO struct {
+		ID            uint                       `json:"id"`
+		CreatedAt     string                     `json:"created_at"`
+		Source        string                     `json:"source"`
+		ConfigVersion int                        `json:"config_version"`
+		ConfigHash    string                     `json:"config_hash"`
+		Summary       string                     `json:"summary"`
+		Diff          []services.ConfigDiffEntry `json:"diff"`
+	}
+	out := make([]revDTO, 0, len(rows))
+	for _, row := range rows {
+		diffs := make([]services.ConfigDiffEntry, 0)
+		if strings.TrimSpace(row.DiffJSON) != "" {
+			_ = json.Unmarshal([]byte(row.DiffJSON), &diffs)
+		}
+		out = append(out, revDTO{
+			ID:            row.ID,
+			CreatedAt:     services.FormatTime(row.CreatedAt),
+			Source:        row.Source,
+			ConfigVersion: row.ConfigVersion,
+			ConfigHash:    row.ConfigHash,
+			Summary:       row.Summary,
+			Diff:          diffs,
+		})
+	}
+	return jsonRes(http.StatusOK, map[string]any{
+		"device_id": deviceID,
+		"revisions": out,
+	})
+}
+
+// RollbackDeviceConfigRevision handles POST /admin/devices/{deviceId}/config/revisions/{revisionId}/rollback
+func RollbackDeviceConfigRevision(r *web.Request) *web.Response {
+	svc := services.From(r)
+	deviceID := r.PathValue("deviceId")
+	revIDStr := r.PathValue("revisionId")
+	revID, err := strconv.ParseUint(revIDStr, 10, 64)
+	if err != nil {
+		return jsonErr(http.StatusBadRequest, "Invalid revisionId")
+	}
+
+	var dev models.Device
+	if err := svc.DB.First(&dev, "device_id = ?", deviceID).Error; err != nil || dev.UnenrolledAt != nil {
+		return jsonErr(http.StatusNotFound, "Device not found")
+	}
+
+	var rev models.ConfigRevision
+	if err := svc.DB.Where("id = ? AND device_id = ?", revID, deviceID).First(&rev).Error; err != nil {
+		return jsonErr(http.StatusNotFound, "Config revision not found")
+	}
+
+	nextVer := dev.ConfigVersion + 1
+	if dev.PendingConfigVersion >= nextVer {
+		nextVer = dev.PendingConfigVersion + 1
+	}
+	now := time.Now().UTC()
+	dev.PendingConfigJSON = rev.ConfigJSON
+	dev.PendingConfigVersion = nextVer
+	dev.DriftRemediationAttempts = 0
+	dev.UpdatedAt = now
+	if err := svc.DB.Save(&dev).Error; err != nil {
+		return jsonErr(http.StatusInternalServerError, "Failed to queue rollback")
+	}
+
+	summary := fmt.Sprintf("配置回滚至快照 #%d (v%d → v%d)", rev.ID, rev.ConfigVersion, nextVer)
+	_ = svc.DB.Create(&models.ConfigPush{
+		ID:            uuid.NewString(),
+		DeviceID:      dev.DeviceID,
+		Kind:          "rollback",
+		ConfigVersion: nextVer,
+		Summary:       summary,
+		Detail:        fmt.Sprintf("revision_id=%d · hash=%s", rev.ID, rev.ConfigHash[:12]),
+		Status:        "pending",
+		CreatedAt:     now,
+	}).Error
+	svc.RecordAudit("admin", "config", "config.rollback", dev.DeviceID, fmt.Sprintf("设备 %s %s", services.DeviceDisplayName(&dev), summary), map[string]any{
+		"revision_id":    rev.ID,
+		"config_version": nextVer,
+	})
+
+	return jsonRes(http.StatusOK, map[string]any{
+		"status":         "queued",
+		"config_version": nextVer,
+		"revision_id":    rev.ID,
+	})
+}
+
+// RemediateDeviceDrift handles POST /admin/devices/{deviceId}/remediate-drift
+func RemediateDeviceDrift(r *web.Request) *web.Response {
+	svc := services.From(r)
+	deviceID := r.PathValue("deviceId")
+
+	var dev models.Device
+	if err := svc.DB.First(&dev, "device_id = ?", deviceID).Error; err != nil || dev.UnenrolledAt != nil {
+		return jsonErr(http.StatusNotFound, "Device not found")
+	}
+
+	resolved := svc.ResolveDeviceSync(&dev)
+	if resolved.Profile == nil {
+		return jsonErr(http.StatusBadRequest, "Device has no bound config profile to remediate against")
+	}
+
+	prof := resolved.Profile
+	baseCfg, _ := services.NormalizeFreeKioskConfig(services.DecodeJSONMap(dev.ConfigJSON))
+	profCfg, _ := services.NormalizeFreeKioskConfig(services.DecodeJSONMap(prof.ConfigJSON))
+	mergedCfg := services.DeepMergeMap(baseCfg, profCfg)
+
+	nextVer := dev.ConfigVersion + 1
+	if dev.PendingConfigVersion >= nextVer {
+		nextVer = dev.PendingConfigVersion + 1
+	}
+	now := time.Now().UTC()
+	dev.PendingConfigJSON = services.EncodeJSON(mergedCfg)
+	if prof.SensitiveConfigEnc != "" {
+		dev.PendingSensitiveConfigEnc = prof.SensitiveConfigEnc
+	}
+	dev.PendingConfigVersion = nextVer
+	dev.DriftRemediationAttempts = 0
+	dev.UpdatedAt = now
+	if err := svc.DB.Save(&dev).Error; err != nil {
+		return jsonErr(http.StatusInternalServerError, "Failed to queue drift remediation")
+	}
+
+	summary := fmt.Sprintf("手动强制纠偏：模板 %s (v%d → 设备 v%d)", prof.Name, prof.Version, nextVer)
+	_ = svc.DB.Create(&models.ConfigPush{
+		ID:            uuid.NewString(),
+		DeviceID:      dev.DeviceID,
+		Kind:          "drift_remediation",
+		ConfigVersion: nextVer,
+		Summary:       summary,
+		Detail:        fmt.Sprintf("profile_id=%s", prof.ID),
+		Status:        "pending",
+		CreatedAt:     now,
+	}).Error
+	svc.RecordAudit("admin", "config", "config.drift_remediated", dev.DeviceID, fmt.Sprintf("管理员对设备 %s 发起%s", services.DeviceDisplayName(&dev), summary), map[string]any{
+		"profile_id":     prof.ID,
+		"config_version": nextVer,
+	})
+
+	return jsonRes(http.StatusOK, map[string]any{
+		"status":         "queued",
+		"config_version": nextVer,
+	})
+}
+
+// SaveDeviceAsProfile handles POST /admin/devices/{deviceId}/save-as-profile
+// Clones a device's current normalized configuration (and optional encrypted secrets) into a new reusable ConfigProfile.
+func SaveDeviceAsProfile(r *web.Request) *web.Response {
+	svc := services.From(r)
+	deviceID := r.PathValue("deviceId")
+
+	var dev models.Device
+	if err := svc.DB.First(&dev, "device_id = ?", deviceID).Error; err != nil {
+		return jsonErr(http.StatusNotFound, "Device not found")
+	}
+	if strings.TrimSpace(dev.ConfigJSON) == "" {
+		return jsonErr(http.StatusBadRequest, "Device has not reported a configuration snapshot yet")
+	}
+
+	var body struct {
+		Name                   string `json:"name"`
+		Description            string `json:"description"`
+		IncludeSensitiveConfig bool   `json:"include_sensitive_config"`
+		BindToDevice           bool   `json:"bind_to_device"`
+	}
+	if err := decodeOptionalJSONBody(r, &body); err != nil {
+		return handleDecodeErr(err)
+	}
+	name := strings.TrimSpace(body.Name)
+	if name == "" {
+		name = fmt.Sprintf("%s 克隆模板", services.DeviceDisplayName(&dev))
+	}
+	desc := strings.TrimSpace(body.Description)
+	if desc == "" {
+		desc = fmt.Sprintf("从设备 %s 当前配置 (v%d) 反向生成", services.DeviceDisplayName(&dev), dev.ConfigVersion)
+	}
+
+	normCfg, _ := services.NormalizeFreeKioskConfig(services.DecodeJSONMap(dev.ConfigJSON))
+	sensEnc := ""
+	if body.IncludeSensitiveConfig && dev.SensitiveConfigEnc != "" {
+		sensEnc = dev.SensitiveConfigEnc
+	}
+
+	now := time.Now().UTC()
+	prof := models.ConfigProfile{
+		ID:                 uuid.NewString(),
+		Name:               name,
+		Description:        desc,
+		ConfigJSON:         services.EncodeJSON(normCfg),
+		SensitiveConfigEnc: sensEnc,
+		Version:            1,
+		CreatedAt:          now,
+		UpdatedAt:          now,
+	}
+
+	err := svc.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&prof).Error; err != nil {
+			return err
+		}
+		if body.BindToDevice {
+			pid := prof.ID
+			dev.ProfileID = &pid
+			dev.SyncMode = services.SyncModeManaged
+			dev.AppliedProfileID = prof.ID
+			dev.AppliedProfileVersion = prof.Version
+			dev.ConfigDrifted = false
+			dev.DriftCount = 0
+			dev.DriftSummaryJSON = "[]"
+			dev.DriftRemediationAttempts = 0
+			dev.UpdatedAt = now
+			if err := tx.Save(&dev).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return jsonErr(http.StatusInternalServerError, "Failed to save device config as profile")
+	}
+
+	svc.RecordAudit("admin", "profile", "profile.cloned_from_device", dev.DeviceID, fmt.Sprintf("从设备 %s 反向生成配置模板「%s」", services.DeviceDisplayName(&dev), prof.Name), map[string]any{
+		"profile_id":     prof.ID,
+		"bind_to_device": body.BindToDevice,
+	})
+
+	return jsonRes(http.StatusCreated, map[string]any{
+		"id":                   prof.ID,
+		"name":                 prof.Name,
+		"description":          prof.Description,
+		"version":              prof.Version,
+		"config":               normCfg,
+		"has_sensitive_config": prof.SensitiveConfigEnc != "",
+		"bound_to_device":      body.BindToDevice,
 	})
 }
 

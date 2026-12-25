@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import {
+  CopyPlus,
   Edit3,
   FolderKanban,
   Plus,
@@ -9,14 +10,17 @@ import {
   Terminal,
   Trash2,
 } from 'lucide-react';
-import type {
-  GroupSummary,
-  GroupSyncMode,
-  ProfileSummary,
-  SensitiveConfig,
+import {
+  getDeviceDisplayName,
+  type DeviceSummary,
+  type GroupSummary,
+  type GroupSyncMode,
+  type ProfileSummary,
+  type SensitiveConfig,
 } from '../types/cloud';
 
 interface GroupsProfilesPanelProps {
+  devices: DeviceSummary[];
   groups: GroupSummary[];
   profiles: ProfileSummary[];
   busy: boolean;
@@ -52,6 +56,15 @@ interface GroupsProfilesPanelProps {
     },
   ) => Promise<void>;
   onDeleteProfile: (profile: ProfileSummary) => void;
+  onSaveDeviceAsProfile: (
+    deviceId: string,
+    payload: {
+      name: string;
+      description?: string;
+      include_sensitive_config: boolean;
+      bind_to_device: boolean;
+    },
+  ) => Promise<void>;
   onTargetGroupOta: (groupId: string) => void;
   onTargetGroupCommand: (groupId: string) => void;
 }
@@ -186,6 +199,7 @@ function visualToConfig(v: VisualProfileState): Record<string, unknown> {
 }
 
 export function GroupsProfilesPanel({
+  devices,
   groups,
   profiles,
   busy,
@@ -195,17 +209,25 @@ export function GroupsProfilesPanel({
   onCreateProfile,
   onUpdateProfile,
   onDeleteProfile,
+  onSaveDeviceAsProfile,
   onTargetGroupOta,
   onTargetGroupCommand,
 }: GroupsProfilesPanelProps) {
   const [tab, setTab] = useState<'groups' | 'profiles'>('groups');
 
-  // Group form state
+  // Group form state (Official FreeKiosk Cloud default: managed with drift auto-remediation)
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [groupName, setGroupName] = useState('');
   const [groupDesc, setGroupDesc] = useState('');
   const [groupProfileId, setGroupProfileId] = useState('');
-  const [groupSyncMode, setGroupSyncMode] = useState<GroupSyncMode>('monitor_only');
+  const [groupSyncMode, setGroupSyncMode] = useState<GroupSyncMode>('managed');
+
+  // Reverse-clone device to profile form state
+  const activeDevices = devices.filter((d) => !d.unenrolled_at);
+  const [cloneDeviceId, setCloneDeviceId] = useState('');
+  const [cloneName, setCloneName] = useState('');
+  const [cloneIncludeSecrets, setCloneIncludeSecrets] = useState(false);
+  const [cloneBindToDevice, setCloneBindToDevice] = useState(true);
 
   // Profile form state
   const [editingProfileId, setEditingProfileId] = useState<string | null>(null);
@@ -225,7 +247,23 @@ export function GroupsProfilesPanel({
     setGroupName('');
     setGroupDesc('');
     setGroupProfileId('');
-    setGroupSyncMode('monitor_only');
+    setGroupSyncMode('managed');
+  };
+
+  const handleCloneSubmit = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!e.currentTarget.checkValidity()) {
+      e.currentTarget.reportValidity();
+      return;
+    }
+    const targetId = cloneDeviceId || activeDevices[0]?.device_id || '';
+    if (!targetId) return;
+    await onSaveDeviceAsProfile(targetId, {
+      name: cloneName.trim(),
+      include_sensitive_config: cloneIncludeSecrets,
+      bind_to_device: cloneBindToDevice,
+    });
+    setCloneName('');
   };
 
   const handleGroupSubmit = async (e: FormEvent<HTMLFormElement>) => {
@@ -379,7 +417,7 @@ export function GroupsProfilesPanel({
                   {editingGroupId ? '编辑设备分组' : '新建设备分组'}
                 </h2>
                 <p>
-                  按实验室、楼层或产线组织设备，支持按组批量推 OTA / 发指令，并可独立开关「仅监控 + OTA（保留 ADB）」或「云端托管配置」。
+                  按实验室、楼层或产线组织设备，支持按组批量推 OTA / 发指令。默认采用官方「云端托管 + 漂移自动纠偏」策略，也可按需切回「仅监控」。
                 </p>
               </div>
               {editingGroupId ? (
@@ -435,7 +473,7 @@ export function GroupsProfilesPanel({
                 <div className="field">
                   <label htmlFor="grp-sync-mode">配置同步策略</label>
                   <span id="grp-sync-mode-hint" className="field__hint">
-                    默认「仅监控 + OTA」返回 sync_action=&quot;none&quot;，不会覆盖 ADB 配置
+                    默认「云端托管」会在绑定模板后自动下发，并在平板本地配置被改偏时自动强制纠偏
                   </span>
                   <select
                     id="grp-sync-mode"
@@ -444,8 +482,8 @@ export function GroupsProfilesPanel({
                     aria-describedby="grp-sync-mode-hint"
                     aria-invalid="false"
                   >
-                    <option value="monitor_only">仅监控 + 静默 OTA（sync_action: none，保留 ADB）</option>
-                    <option value="managed">云端托管配置（sync_action: apply，自动同步模板）</option>
+                    <option value="managed">云端托管 + 漂移自动纠偏（官方默认，sync_action: apply）</option>
+                    <option value="monitor_only">仅监控 + 静默 OTA（sync_action: none，关闭配置同步）</option>
                   </select>
                 </div>
 
@@ -519,12 +557,12 @@ export function GroupsProfilesPanel({
                           {g.sync_mode === 'managed' ? (
                             <span className="status-badge status-badge--blue">
                               <Sliders size={12} aria-hidden="true" />
-                              云端托管 (apply)
+                              云端托管 · 漂移保护
                             </span>
                           ) : (
-                            <span className="status-badge status-badge--online">
+                            <span className="status-badge status-badge--muted">
                               <ShieldCheck size={12} aria-hidden="true" />
-                              保留 ADB (none)
+                              仅监控 (none)
                             </span>
                           )}
                         </td>
@@ -580,6 +618,90 @@ export function GroupsProfilesPanel({
         </div>
       ) : (
         <div className="section-stack">
+          {activeDevices.length > 0 ? (
+            <section className="panel-card" aria-labelledby="clone-device-heading">
+              <div className="panel-card__head">
+                <div>
+                  <h2 id="clone-device-heading">从已有设备一键克隆为配置模板</h2>
+                  <p>
+                    把一台已调好的平板当前真实配置反向提取为标准模板，可选立即绑定该设备并开启云端防篡改漂移纠偏。
+                  </p>
+                </div>
+              </div>
+              <form onSubmit={handleCloneSubmit} className="stack-form">
+                <div className="form-grid">
+                  <div className="field">
+                    <label htmlFor="clone-device-select">来源设备</label>
+                    <span id="clone-device-hint" className="field__hint">
+                      将提取该设备最近一次心跳上报的规范化完整配置
+                    </span>
+                    <select
+                      id="clone-device-select"
+                      value={cloneDeviceId || activeDevices[0]?.device_id || ''}
+                      onChange={(e) => {
+                        const nextId = e.target.value;
+                        setCloneDeviceId(nextId);
+                        const dev = activeDevices.find((d) => d.device_id === nextId);
+                        if (dev && !cloneName.trim()) {
+                          setCloneName(`${getDeviceDisplayName(dev)} 标准模板`);
+                        }
+                      }}
+                      aria-describedby="clone-device-hint"
+                    >
+                      {activeDevices.map((d) => (
+                        <option key={d.device_id} value={d.device_id}>
+                          {getDeviceDisplayName(d)} (v{d.config_version})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="field">
+                    <label htmlFor="clone-profile-name">新模板名称</label>
+                    <span id="clone-name-hint" className="field__hint">
+                      留空将按设备型号自动命名
+                    </span>
+                    <input
+                      id="clone-profile-name"
+                      type="text"
+                      maxLength={120}
+                      value={cloneName}
+                      onChange={(e) => setCloneName(e.target.value)}
+                      placeholder="例如：实验室联想平板基准配置"
+                      aria-describedby="clone-name-hint"
+                    />
+                  </div>
+                </div>
+
+                <div className="checkbox-grid">
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={cloneBindToDevice}
+                      onChange={(e) => setCloneBindToDevice(e.target.checked)}
+                    />
+                    <span>创建后立即绑定该设备并启用「云端托管 + 漂移保护」</span>
+                  </label>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={cloneIncludeSecrets}
+                      onChange={(e) => setCloneIncludeSecrets(e.target.checked)}
+                    />
+                    <span>同时克隆已加密存储的 MQTT / REST API 凭据</span>
+                  </label>
+                </div>
+
+                <div className="form-actions">
+                  <button type="submit" className="btn btn--secondary" disabled={busy}>
+                    <CopyPlus size={15} aria-hidden="true" />
+                    从设备反向生成模板
+                  </button>
+                </div>
+              </form>
+            </section>
+          ) : null}
+
           <section className="panel-card" aria-labelledby="profile-form-heading">
             <div className="panel-card__head">
               <div>

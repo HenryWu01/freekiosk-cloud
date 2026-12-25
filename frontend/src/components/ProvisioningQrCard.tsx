@@ -80,7 +80,7 @@ export function ProvisioningQrCard({
     }
     let cancelled = false;
     void QRCode.toDataURL(result.qr_json, {
-      width: 320,
+      width: 520,
       margin: 2,
       errorCorrectionLevel: 'M',
       color: {

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -455,5 +456,126 @@ func TestFlatBackupConfigNormalizationAndConfigPushHistory(t *testing.T) {
 	}
 	if !actions["config.pushed"] || !actions["config.delivered"] || !actions["config.applied"] {
 		t.Fatalf("expected full audit lifecycle (pushed/delivered/applied), got %v", actions)
+	}
+}
+
+func TestDriftAutoRemediationSaveAsProfileAndRollback(t *testing.T) {
+	srv, err := app.New(app.Options{
+		DataDir:    t.TempDir(),
+		AdminToken: "admin-drift",
+		QuietLogs:  true,
+	})
+	if err != nil {
+		t.Fatalf("boot failed: %v", err)
+	}
+	defer srv.Close()
+	ts := httptest.NewServer(srv.App)
+	defer ts.Close()
+	client := ts.Client()
+	admin := "admin-drift"
+
+	// Enroll tablet and send initial heartbeat config
+	_, tokRes, _ := doJSON(t, client, http.MethodPost, ts.URL+"/admin/tokens", admin, map[string]any{})
+	_, eRes, _ := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/devices/enroll/", "", map[string]any{"token": tokRes["token"].(string)})
+	devID, apiKey := eRes["device_id"].(string), eRes["api_key"].(string)
+
+	initialCfg := map[string]any{
+		"general": map[string]any{
+			"displayMode": "external_app",
+			"externalApp": map[string]any{
+				"mode":       "multi",
+				"appearance": map[string]any{"backgroundColor": "#ffffff", "title": "Lab Tab"},
+			},
+		},
+		"security": map[string]any{
+			"kioskEnabled": true,
+		},
+	}
+	_, _, _ = doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/devices/"+devID+"/heartbeat/", apiKey, map[string]any{
+		"config_version": 1,
+		"config":         initialCfg,
+	})
+
+	// 1. Reverse-save device's live config as a ConfigProfile and bind it as managed
+	code, profRes, _ := doJSON(t, client, http.MethodPost, ts.URL+"/admin/devices/"+devID+"/save-as-profile", admin, map[string]any{
+		"name":           "Golden Lab Template",
+		"bind_to_device": true,
+	})
+	if code != http.StatusCreated || profRes["bound_to_device"] != true {
+		t.Fatalf("expected 201 save-as-profile, got %d %v", code, profRes)
+	}
+
+	// Heartbeat with matching config -> no drift, sync_action: "none"
+	code, hbClean, _ := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/devices/"+devID+"/heartbeat/", apiKey, map[string]any{
+		"config_version": 1,
+		"config":         initialCfg,
+	})
+	if code != http.StatusOK || hbClean["sync_action"] != "none" {
+		t.Fatalf("expected clean sync_action=none, got %d %v", code, hbClean)
+	}
+
+	// 2. Simulate someone locally tampering on the tablet (kioskEnabled=false, backgroundColor=#000000)
+	tamperedCfg := map[string]any{
+		"general": map[string]any{
+			"displayMode": "external_app",
+			"externalApp": map[string]any{
+				"mode":       "multi",
+				"appearance": map[string]any{"backgroundColor": "#000000", "title": "Lab Tab"},
+			},
+		},
+		"security": map[string]any{
+			"kioskEnabled": false,
+		},
+	}
+	code, hbDrift, _ := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/devices/"+devID+"/heartbeat/", apiKey, map[string]any{
+		"config_version": 1,
+		"config":         tamperedCfg,
+	})
+	if code != http.StatusOK || hbDrift["sync_action"] != "apply" || hbDrift["config_version"].(float64) != 2 {
+		t.Fatalf("expected automatic drift remediation sync_action=apply v2, got %d %v", code, hbDrift)
+	}
+	remediated := hbDrift["config"].(map[string]any)
+	if remediated["security"].(map[string]any)["kioskEnabled"] != true {
+		t.Fatalf("expected drift remediation to restore security.kioskEnabled=true, got %v", remediated)
+	}
+
+	// Device confirms applying remediation -> drift clears back to false
+	code, hbRecovered, _ := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/devices/"+devID+"/heartbeat/", apiKey, map[string]any{
+		"config_version": 2,
+		"config":         initialCfg,
+	})
+	if code != http.StatusOK || hbRecovered["sync_action"] != "none" {
+		t.Fatalf("expected sync_action=none after drift recovered, got %d %v", code, hbRecovered)
+	}
+
+	// 3. Inspect config revision history -> should have 3 revisions (initial -> tampered with 2-field diff -> restored)
+	code, revRes, _ := doJSON(t, client, http.MethodGet, ts.URL+"/admin/devices/"+devID+"/config/revisions", admin, nil)
+	if code != http.StatusOK {
+		t.Fatalf("expected 200 config revisions, got %d", code)
+	}
+	revs := revRes["revisions"].([]any)
+	if len(revs) != 3 {
+		t.Fatalf("expected 3 deduplicated config revisions, got %d: %v", len(revs), revs)
+	}
+	tamperedRev := revs[1].(map[string]any)
+	if len(tamperedRev["diff"].([]any)) != 2 {
+		t.Fatalf("expected 2 field diffs on tampered revision, got %v", tamperedRev["diff"])
+	}
+
+	// 4. Rollback to the middle revision -> queues one-shot rollback push
+	tamperedRevID := int(tamperedRev["id"].(float64))
+	code, rbRes, _ := doJSON(t, client, http.MethodPost, ts.URL+"/admin/devices/"+devID+"/config/revisions/"+strconv.Itoa(tamperedRevID)+"/rollback", admin, nil)
+	if code != http.StatusOK || rbRes["config_version"].(float64) != 3 {
+		t.Fatalf("expected 200 rollback v3, got %d %v", code, rbRes)
+	}
+	code, hbRb, _ := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/devices/"+devID+"/heartbeat/", apiKey, map[string]any{
+		"config_version": 2,
+		"config":         initialCfg,
+	})
+	if code != http.StatusOK || hbRb["sync_action"] != "apply" || hbRb["config_version"].(float64) != 3 {
+		t.Fatalf("expected rollback delivered as v3, got %d %v", code, hbRb)
+	}
+	if hbRb["config"].(map[string]any)["security"].(map[string]any)["kioskEnabled"] != false {
+		t.Fatalf("expected rolled-back snapshot security.kioskEnabled=false, got %v", hbRb["config"])
 	}
 }

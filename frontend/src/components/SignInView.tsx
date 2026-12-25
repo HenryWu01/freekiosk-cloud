@@ -43,18 +43,18 @@ export function SignInView({
           </div>
 
           <h1 className="signin-hero__headline">
-            在保留 ADB 与本地配置的前提下，统一调度静默 OTA 更新
+            云端托管防篡改、漂移自动纠偏与静默 OTA 集群控制台
           </h1>
           <p className="signin-hero__lead">
-            基于 Go + GORM 与官方 Laravel Go 构建的轻量本地控制面，完全兼容 FreeKiosk Cloud 设备协议。
+            基于 Go + GORM 与官方 Laravel Go 构建的轻量本地控制面，深度对齐 FreeKiosk Cloud 设备协议与托管行为。
           </p>
 
           <ul className="signin-pillars">
             <li>
               <ShieldCheck size={18} aria-hidden="true" />
               <div>
-                <strong>配置零覆盖保护</strong>
-                <span>心跳默认返回 sync_action = &quot;none&quot;，不会覆盖平板上的 ADB 或本机设置。</span>
+                <strong>配置漂移检测与自动纠偏</strong>
+                <span>绑定配置模板后持续比对平板本地状态，检测到篡改即自动拉回，并保留完整版本 Diff 与一键回滚。</span>
               </div>
             </li>
             <li>
