@@ -1071,7 +1071,12 @@ export function App() {
                     查看全部与审计日志
                   </button>
                 </div>
-                <HistoryTable items={history} devices={devices} compact />
+                <HistoryTable
+                  items={history}
+                  devices={devices}
+                  compact
+                  onViewScreenshot={handleViewScreenshot}
+                />
               </section>
             </div>
           ) : null}
@@ -1203,7 +1208,11 @@ export function App() {
                 </div>
               </div>
               {historyTab === 'tasks' ? (
-                <HistoryTable items={history} devices={devices} />
+                <HistoryTable
+                  items={history}
+                  devices={devices}
+                  onViewScreenshot={handleViewScreenshot}
+                />
               ) : (
                 <AuditLogsPanel
                   devices={devices}

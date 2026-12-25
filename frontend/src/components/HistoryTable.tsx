@@ -1,12 +1,13 @@
 import { useState } from 'react';
-import { History } from 'lucide-react';
+import { Camera, History } from 'lucide-react';
 import { formatClock } from '../api/client';
-import type { DeviceSummary, HistoryItem } from '../types/cloud';
+import { getDeviceDisplayName, type DeviceSummary, type HistoryItem } from '../types/cloud';
 
 interface HistoryTableProps {
   items: HistoryItem[];
   devices: DeviceSummary[];
   compact?: boolean;
+  onViewScreenshot?: (device: DeviceSummary) => void;
 }
 
 const STATUS_LABEL: Record<string, { text: string; cls: string }> = {
@@ -16,17 +17,18 @@ const STATUS_LABEL: Record<string, { text: string; cls: string }> = {
   error: { text: '失败', cls: 'status-badge--error' },
 };
 
-export function HistoryTable({ items, devices, compact = false }: HistoryTableProps) {
+export function HistoryTable({
+  items,
+  devices,
+  compact = false,
+  onViewScreenshot,
+}: HistoryTableProps) {
   const [filter, setFilter] = useState<string>('all');
 
+  const findDevice = (id: string) => devices.find((d) => d.device_id === id);
   const deviceLabel = (id: string) => {
-    const found = devices.find((d) => d.device_id === id);
-    if (!found) return id.slice(0, 8);
-    return (
-      [found.device_info?.manufacturer, found.device_info?.model]
-        .filter(Boolean)
-        .join(' ') || id.slice(0, 8)
-    );
+    const found = findDevice(id);
+    return found ? getDeviceDisplayName(found) : id.slice(0, 8);
   };
 
   const filtered =
@@ -87,6 +89,13 @@ export function HistoryTable({ items, devices, compact = false }: HistoryTablePr
                   text: item.status,
                   cls: 'status-badge--muted',
                 };
+                const targetDev = findDevice(item.device_id);
+                const canPreviewShot = Boolean(
+                  onViewScreenshot &&
+                    item.kind === 'screenshot' &&
+                    item.status === 'success' &&
+                    targetDev?.has_screenshot,
+                );
                 return (
                   <tr key={`${item.kind}-${item.id}`}>
                     <th scope="row">
@@ -109,9 +118,21 @@ export function HistoryTable({ items, devices, compact = false }: HistoryTablePr
                       {item.error_message ? (
                         <span className="text-danger">{item.error_message}</span>
                       ) : item.completed_at ? (
-                        <span className="cell-sub tabular">
-                          完成于 {formatClock(item.completed_at)}
-                        </span>
+                        <div className="row-actions">
+                          <span className="cell-sub tabular">
+                            完成于 {formatClock(item.completed_at)}
+                          </span>
+                          {canPreviewShot && targetDev ? (
+                            <button
+                              type="button"
+                              className="btn btn--secondary btn--sm"
+                              onClick={() => onViewScreenshot?.(targetDev)}
+                            >
+                              <Camera size={13} aria-hidden="true" />
+                              查看截图
+                            </button>
+                          ) : null}
+                        </div>
                       ) : (
                         <span className="cell-sub">等待设备回报</span>
                       )}
