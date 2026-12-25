@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"freekiosk-cloud/app"
+	"freekiosk-cloud/app/models"
 )
 
 func doJSON(t *testing.T, client *http.Client, method, url, bearer string, body any) (int, map[string]any, []byte) {
@@ -448,5 +449,198 @@ func TestThirdPartyOTAWarningAndForceUnenroll(t *testing.T) {
 	code, _, _ = doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/devices/"+devID+"/heartbeat", apiKey, map[string]any{})
 	if code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 after force_unenroll took effect, got %d", code)
+	}
+}
+
+func TestSensitiveConfigEncryptionAndCommandAlignment(t *testing.T) {
+	dataDir := t.TempDir()
+	srv, err := app.New(app.Options{
+		DataDir:    dataDir,
+		AdminToken: "admin-sec",
+		QuietLogs:  true,
+	})
+	if err != nil {
+		t.Fatalf("boot failed: %v", err)
+	}
+	defer srv.Close()
+	ts := httptest.NewServer(srv.App)
+	defer ts.Close()
+	client := ts.Client()
+
+	// Enroll device
+	_, tokRes, _ := doJSON(t, client, http.MethodPost, ts.URL+"/admin/tokens", "admin-sec", map[string]any{"reusable": false})
+	_, enrollRes, _ := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/devices/enroll/", "", map[string]any{
+		"token": tokRes["token"].(string),
+	})
+	devID := enrollRes["device_id"].(string)
+	apiKey := enrollRes["api_key"].(string)
+
+	// 1. Heartbeat reports config + sensitive_config (matching CloudSyncService.ts)
+	code, hbRes, _ := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/devices/"+devID+"/heartbeat/", apiKey, map[string]any{
+		"network": map[string]any{
+			"wifi_ssid":           "Lab-5G",
+			"wifi_signal_dbm":     -48,
+			"ethernet_connected":  false,
+			"cellular_connected":  true,
+			"cellular_carrier":    "CMCC",
+			"cellular_network_type": "5G",
+		},
+		"app": map[string]any{
+			"device_owner": true,
+			"kiosk_mode":   true,
+			"capabilities": []string{"device_owner", "kiosk_mode", "signage_web"},
+		},
+		"system": map[string]any{
+			"app_version":        "2.2.1-beta.3",
+			"form_factor":        "tablet",
+			"free_storage_mb":    24500,
+			"free_memory_mb":     3100,
+			"uptime_seconds":     7200,
+			"timezone":           "Asia/Shanghai",
+			"utc_offset_minutes": 480,
+		},
+		"config_version": 1,
+		"config": map[string]any{
+			"display_mode":         "external_app",
+			"multi_app_appearance": map[string]any{"backgroundColor": "#ffffff"},
+		},
+		"sensitive_config": map[string]any{
+			"pin":                   nil,
+			"mqttPassword":          "super-mqtt-pass-99",
+			"restApiKey":            "fk-rest-secret-key",
+			"httpBasicAuthPassword": "",
+		},
+	})
+	if code != http.StatusOK || hbRes["sync_action"] != "none" {
+		t.Fatalf("expected 200 sync_action=none, got %d %v", code, hbRes)
+	}
+
+	// Verify DB column holds AES-256-GCM ciphertext, NOT plaintext!
+	var dbDev models.Device
+	if err := srv.Service.DB.First(&dbDev, "device_id = ?", devID).Error; err != nil {
+		t.Fatalf("read db device: %v", err)
+	}
+	if !strings.HasPrefix(dbDev.SensitiveConfigEnc, "enc:v1:") {
+		t.Fatalf("expected enc:v1: ciphertext in DB, got %q", dbDev.SensitiveConfigEnc)
+	}
+	if strings.Contains(dbDev.SensitiveConfigEnc, "super-mqtt-pass-99") || strings.Contains(dbDev.SensitiveConfigEnc, "fk-rest-secret-key") {
+		t.Fatalf("plaintext secret leaked into DB column")
+	}
+
+	// Default admin GET masks secrets; ?reveal_secrets=1 decrypts them
+	code, cfgMasked, _ := doJSON(t, client, http.MethodGet, ts.URL+"/admin/devices/"+devID+"/config", "admin-sec", nil)
+	if code != http.StatusOK || cfgMasked["sensitive_config"] != nil {
+		t.Fatalf("expected masked response without reveal_secrets, got %d %v", code, cfgMasked)
+	}
+	summary := cfgMasked["sensitive_config_summary"].(map[string]any)
+	if summary["has_mqtt_password"] != true || summary["has_rest_api_key"] != true || summary["has_http_basic_auth_password"] != false {
+		t.Fatalf("unexpected sensitive summary: %v", summary)
+	}
+
+	code, cfgRevealed, _ := doJSON(t, client, http.MethodGet, ts.URL+"/admin/devices/"+devID+"/config?reveal_secrets=1", "admin-sec", nil)
+	if code != http.StatusOK {
+		t.Fatalf("expected 200 reveal_secrets, got %d", code)
+	}
+	revealed := cfgRevealed["sensitive_config"].(map[string]any)
+	if revealed["mqttPassword"] != "super-mqtt-pass-99" || revealed["restApiKey"] != "fk-rest-secret-key" {
+		t.Fatalf("unexpected decrypted secrets: %v", revealed)
+	}
+
+	// 2. Push ONLY sensitive_config (remote PIN reset) -> heartbeat echoes existing config + decrypted sensitive_config
+	code, pushRes, _ := doJSON(t, client, http.MethodPost, ts.URL+"/admin/devices/"+devID+"/config", "admin-sec", map[string]any{
+		"sensitive_config": map[string]any{
+			"pin":          "987654",
+			"mqttPassword": "rotated-mqtt-password",
+		},
+	})
+	if code != http.StatusOK || pushRes["config_version"].(float64) != 2 {
+		t.Fatalf("expected 200 version=2 pushing sensitive_config, got %d %v", code, pushRes)
+	}
+
+	code, hbApply, _ := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/devices/"+devID+"/heartbeat/", apiKey, map[string]any{
+		"config_version": 1,
+	})
+	if code != http.StatusOK || hbApply["sync_action"] != "apply" || hbApply["config_version"].(float64) != 2 {
+		t.Fatalf("expected sync_action=apply version=2, got %d %v", code, hbApply)
+	}
+	echoedCfg, ok := hbApply["config"].(map[string]any)
+	if !ok || echoedCfg["display_mode"] != "external_app" {
+		t.Fatalf("expected existing config echoed alongside sensitive_config so CloudSyncService applies it, got %v", hbApply["config"])
+	}
+	pushedSens, ok := hbApply["sensitive_config"].(map[string]any)
+	if !ok || pushedSens["pin"] != "987654" || pushedSens["mqttPassword"] != "rotated-mqtt-password" {
+		t.Fatalf("unexpected pushed sensitive_config: %v", hbApply["sensitive_config"])
+	}
+
+	// Confirming version 2 clears pending sensitive config and reverts to sync_action="none"
+	code, hbDone, _ := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/devices/"+devID+"/heartbeat/", apiKey, map[string]any{
+		"config_version": 2,
+	})
+	if code != http.StatusOK || hbDone["sync_action"] != "none" || hbDone["sensitive_config"] != nil {
+		t.Fatalf("expected sync_action=none & nil sensitive_config after confirm, got %d %v", code, hbDone)
+	}
+
+	// 3. Command alignment: launch_app uses package_name, add_wifi_network delivers real password but masks history
+	code, _, _ = doJSON(t, client, http.MethodPost, ts.URL+"/admin/commands", "admin-sec", map[string]any{
+		"device_id": devID,
+		"type":      "launch_app",
+		"params":    map[string]any{"package": "com.example.kioskapp"},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("expected 201 launch_app with legacy package alias normalized, got %d", code)
+	}
+	code, _, _ = doJSON(t, client, http.MethodPost, ts.URL+"/admin/commands", "admin-sec", map[string]any{
+		"device_id": devID,
+		"type":      "add_wifi_network",
+		"params":    map[string]any{"ssid": "Lab-Backup", "password": "wifi-secret-password"},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("expected 201 add_wifi_network, got %d", code)
+	}
+	code, _, _ = doJSON(t, client, http.MethodPost, ts.URL+"/admin/commands", "admin-sec", map[string]any{
+		"device_id": devID,
+		"type":      "play_sound",
+		"params":    map[string]any{"url": "https://cdn.example.com/alert.mp3"},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("expected 201 play_sound, got %d", code)
+	}
+	code, _, _ = doJSON(t, client, http.MethodPost, ts.URL+"/admin/commands", "admin-sec", map[string]any{
+		"device_id": devID,
+		"type":      "audio_stop",
+		"params":    map[string]any{},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("expected 201 audio_stop, got %d", code)
+	}
+
+	// Poll commands as device -> verify launch_app has package_name & add_wifi_network has real password
+	code, cmdsRes, _ := doJSON(t, client, http.MethodGet, ts.URL+"/api/v1/devices/"+devID+"/commands/", apiKey, nil)
+	if code != http.StatusOK {
+		t.Fatalf("expected 200 commands poll, got %d", code)
+	}
+	cmds := cmdsRes["commands"].([]any)
+	if len(cmds) != 4 {
+		t.Fatalf("expected 4 commands, got %d", len(cmds))
+	}
+	launchParams := cmds[0].(map[string]any)["params"].(map[string]any)
+	if launchParams["package_name"] != "com.example.kioskapp" {
+		t.Fatalf("expected launch_app params.package_name=com.example.kioskapp, got %v", launchParams)
+	}
+	wifiParams := cmds[1].(map[string]any)["params"].(map[string]any)
+	if wifiParams["ssid"] != "Lab-Backup" || wifiParams["password"] != "wifi-secret-password" {
+		t.Fatalf("expected real wifi credentials delivered to device, got %v", wifiParams)
+	}
+
+	// Overview history MUST mask Wi-Fi password
+	_, ovRes, _ := doJSON(t, client, http.MethodGet, ts.URL+"/admin/overview", "admin-sec", nil)
+	for _, rawItem := range ovRes["history"].([]any) {
+		item := rawItem.(map[string]any)
+		if item["kind"] == "add_wifi_network" {
+			detail := item["detail"].(string)
+			if strings.Contains(detail, "wifi-secret-password") {
+				t.Fatalf("Wi-Fi password leaked in admin overview history: %s", detail)
+			}
+		}
 	}
 }

@@ -28,6 +28,7 @@ type Options struct {
 	DataDir         string
 	DBPath          string
 	AdminToken      string
+	EncryptionKey   string
 	OrgName         string
 	PublicBaseURL   string
 	IsNativeTLS     bool
@@ -57,6 +58,7 @@ func New(opts Options) (*Server, error) {
 		DataDir:         opts.DataDir,
 		DBPath:          opts.DBPath,
 		AdminToken:      opts.AdminToken,
+		EncryptionKey:   opts.EncryptionKey,
 		OrgName:         opts.OrgName,
 		PublicBaseURL:   opts.PublicBaseURL,
 		IsNativeTLS:     opts.IsNativeTLS,

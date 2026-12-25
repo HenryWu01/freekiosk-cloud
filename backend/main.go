@@ -22,6 +22,7 @@ func main() {
 	dataDir := envOr("DATA_DIR", filepath.Join(".", "data"))
 	dbPath := os.Getenv("DB_PATH")
 	adminToken := os.Getenv("ADMIN_TOKEN")
+	encryptionKey := os.Getenv("ENCRYPTION_KEY")
 	orgName := envOr("ORG_NAME", "FreeKiosk Local Cloud")
 	publicBaseURL := strings.TrimRight(os.Getenv("PUBLIC_BASE_URL"), "/")
 	tlsCert := os.Getenv("TLS_CERT")
@@ -54,6 +55,7 @@ func main() {
 		DataDir:         dataDir,
 		DBPath:          dbPath,
 		AdminToken:      adminToken,
+		EncryptionKey:   encryptionKey,
 		OrgName:         orgName,
 		PublicBaseURL:   publicBaseURL,
 		IsNativeTLS:     isNativeTLS,

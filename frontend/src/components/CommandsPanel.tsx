@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { Send } from 'lucide-react';
+import { Eye, EyeOff, Send } from 'lucide-react';
 import type { DeviceSummary } from '../types/cloud';
 
 interface CommandsPanelProps {
@@ -12,11 +12,19 @@ interface CommandsPanelProps {
   }) => Promise<void>;
 }
 
+type ParamKind =
+  | 'toast'
+  | 'launch_app'
+  | 'speak'
+  | 'play_sound'
+  | 'execute_js'
+  | 'add_wifi_network';
+
 const COMMAND_OPTIONS: Array<{
   type: string;
   label: string;
   desc: string;
-  paramKind?: 'toast' | 'launch_app' | 'speak' | 'execute_js';
+  paramKind?: ParamKind;
 }> = [
   { type: 'screenshot', label: '远程截屏 (screenshot)', desc: '立即截取当前屏幕并回传至控制台' },
   { type: 'reload', label: '刷新界面 (reload)', desc: '重新加载当前 Kiosk 页面或界面' },
@@ -27,8 +35,11 @@ const COMMAND_OPTIONS: Array<{
   { type: 'screensaver_off', label: '关闭屏保 (screensaver_off)', desc: '退出屏保回到主界面' },
   { type: 'clear_cache', label: '清理缓存 (clear_cache)', desc: '清除 WebView 缓存文件' },
   { type: 'toast', label: '弹出提示消息 (toast)', desc: '在平板底部显示一条提示文字', paramKind: 'toast' },
-  { type: 'launch_app', label: '启动指定应用 (launch_app)', desc: '切换到指定 Android 包名应用', paramKind: 'launch_app' },
+  { type: 'launch_app', label: '启动指定应用 (launch_app)', desc: '切换到指定 Android 包名应用（传递 package_name）', paramKind: 'launch_app' },
+  { type: 'add_wifi_network', label: '预置 Wi-Fi 网络 (add_wifi_network)', desc: '将新 Wi-Fi 凭据写入系统备选网络，不会立即断网切换', paramKind: 'add_wifi_network' },
   { type: 'speak', label: '语音播报 (speak)', desc: '使用系统 TTS 朗读一段文本', paramKind: 'speak' },
+  { type: 'play_sound', label: '播放音频 (play_sound)', desc: '从指定 URL 播放提示音或音频文件', paramKind: 'play_sound' },
+  { type: 'audio_stop', label: '停止音频播放 (audio_stop)', desc: '立即停止当前正在播放的语音或音频' },
   { type: 'execute_js', label: '执行网页脚本 (execute_js)', desc: '在 WebView 中执行自定义 JavaScript', paramKind: 'execute_js' },
   { type: 'reboot', label: '重启设备 (reboot)', desc: '需要 Device Owner 权限重启整机' },
 ];
@@ -43,6 +54,10 @@ export function CommandsPanel({
   const [cmdType, setCmdType] = useState('screenshot');
   const [message, setMessage] = useState('');
   const [pkgName, setPkgName] = useState('');
+  const [soundUrl, setSoundUrl] = useState('');
+  const [wifiSsid, setWifiSsid] = useState('');
+  const [wifiPassword, setWifiPassword] = useState('');
+  const [showWifiPwd, setShowWifiPwd] = useState(false);
   const [jsCode, setJsCode] = useState('');
 
   const selectedMeta = COMMAND_OPTIONS.find((c) => c.type === cmdType);
@@ -56,7 +71,12 @@ export function CommandsPanel({
     const params: Record<string, unknown> = {};
     if (cmdType === 'toast') params.message = message.trim();
     if (cmdType === 'speak') params.text = message.trim();
-    if (cmdType === 'launch_app') params.package = pkgName.trim();
+    if (cmdType === 'launch_app') params.package_name = pkgName.trim();
+    if (cmdType === 'play_sound') params.url = soundUrl.trim();
+    if (cmdType === 'add_wifi_network') {
+      params.ssid = wifiSsid.trim();
+      params.password = wifiPassword;
+    }
     if (cmdType === 'execute_js') params.code = jsCode;
 
     await onSendCommand({
@@ -64,6 +84,9 @@ export function CommandsPanel({
       type: cmdType,
       params,
     });
+    if (cmdType === 'add_wifi_network') {
+      setWifiPassword('');
+    }
   };
 
   return (
@@ -72,7 +95,7 @@ export function CommandsPanel({
         <div>
           <h2 id="commands-heading">远程运维指令</h2>
           <p>
-            向单台或全部在线平板下发标准 FreeKiosk Cloud 控制指令，结果会自动回传至执行记录。
+            与 FreeKiosk 客户端 <code>CloudCommandService</code> 全部 16 项指令完全对齐，执行结果会自动回传至执行记录。
           </p>
         </div>
       </div>
@@ -92,14 +115,18 @@ export function CommandsPanel({
               aria-invalid="false"
             >
               <option value="all">全部活跃设备 ({activeDevices.length} 台)</option>
-              {activeDevices.map((d) => (
-                <option key={d.device_id} value={d.device_id}>
-                  {[d.device_info?.manufacturer, d.device_info?.model]
+              {activeDevices.map((d) => {
+                const sys = d.telemetry?.system;
+                const name =
+                  [sys?.manufacturer || d.device_info?.manufacturer, sys?.model || d.device_info?.model]
                     .filter(Boolean)
-                    .join(' ') || d.device_id.slice(0, 8)}{' '}
-                  ({d.online ? '在线' : '离线'})
-                </option>
-              ))}
+                    .join(' ') || d.device_id.slice(0, 8);
+                return (
+                  <option key={d.device_id} value={d.device_id}>
+                    {name} ({d.online ? '在线' : '离线'})
+                  </option>
+                );
+              })}
             </select>
           </div>
 
@@ -151,7 +178,7 @@ export function CommandsPanel({
 
         {selectedMeta?.paramKind === 'launch_app' ? (
           <div className="field">
-            <label htmlFor="cmd-pkg">启动应用包名</label>
+            <label htmlFor="cmd-pkg">启动应用包名 (package_name)</label>
             <span id="cmd-pkg-hint" className="field__hint">
               填写已安装在平板上的 Android 应用包名
             </span>
@@ -169,6 +196,90 @@ export function CommandsPanel({
             />
             <div id="cmd-pkg-error" className="error-msg">
               <span role="img" aria-label="错误">!</span> 请输入合法的 Android 包名。
+            </div>
+            <div className="quick-chips">
+              <button type="button" className="chip-btn" onClick={() => setPkgName('com.example.kioskapp')}>
+                com.example.kioskapp
+              </button>
+              <button type="button" className="chip-btn" onClick={() => setPkgName('com.freekiosk')}>
+                com.freekiosk
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {selectedMeta?.paramKind === 'add_wifi_network' ? (
+          <div className="form-grid">
+            <div className="field">
+              <label htmlFor="cmd-wifi-ssid">Wi-Fi 名称 (SSID)</label>
+              <span id="cmd-wifi-ssid-hint" className="field__hint">
+                平板已保存同名网络时会安全拒绝覆盖，避免远程断网
+              </span>
+              <input
+                id="cmd-wifi-ssid"
+                type="text"
+                required
+                value={wifiSsid}
+                onChange={(e) => setWifiSsid(e.target.value)}
+                placeholder="例如 Lab-WiFi-5G"
+                aria-describedby="cmd-wifi-ssid-hint"
+                data-error="cmd-wifi-ssid-error"
+                aria-invalid="false"
+              />
+              <div id="cmd-wifi-ssid-error" className="error-msg">
+                <span role="img" aria-label="错误">!</span> 请输入要预置的 Wi-Fi SSID 名称。
+              </div>
+            </div>
+
+            <div className="field">
+              <label htmlFor="cmd-wifi-password">Wi-Fi 密码（开放网络留空）</label>
+              <span id="cmd-wifi-password-hint" className="field__hint">
+                执行历史记录中将自动脱敏，不回显明文密码
+              </span>
+              <div className="input-with-action">
+                <input
+                  id="cmd-wifi-password"
+                  type={showWifiPwd ? 'text' : 'password'}
+                  value={wifiPassword}
+                  onChange={(e) => setWifiPassword(e.target.value)}
+                  autoComplete="new-password"
+                  placeholder="WPA2 / WPA3 密码"
+                  aria-describedby="cmd-wifi-password-hint"
+                  aria-invalid="false"
+                />
+                <button
+                  type="button"
+                  className="icon-btn icon-btn--inset"
+                  onClick={() => setShowWifiPwd((v) => !v)}
+                  aria-label={showWifiPwd ? '隐藏 Wi-Fi 密码' : '显示 Wi-Fi 密码'}
+                >
+                  {showWifiPwd ? <EyeOff size={16} aria-hidden="true" /> : <Eye size={16} aria-hidden="true" />}
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : null}
+
+        {selectedMeta?.paramKind === 'play_sound' ? (
+          <div className="field">
+            <label htmlFor="cmd-sound-url">音频文件地址 (URL)</label>
+            <span id="cmd-sound-url-hint" className="field__hint">
+              支持 http:// 或 https:// 可直接访问的音频资源（MP3 / WAV / OGG）
+            </span>
+            <input
+              id="cmd-sound-url"
+              type="url"
+              required
+              pattern="^https?://.+"
+              value={soundUrl}
+              onChange={(e) => setSoundUrl(e.target.value)}
+              placeholder="https://assets.example.com/chime.mp3"
+              aria-describedby="cmd-sound-url-hint"
+              data-error="cmd-sound-url-error"
+              aria-invalid="false"
+            />
+            <div id="cmd-sound-url-error" className="error-msg">
+              <span role="img" aria-label="错误">!</span> 请输入以 http:// 或 https:// 开头的音频 URL。
             </div>
           </div>
         ) : null}

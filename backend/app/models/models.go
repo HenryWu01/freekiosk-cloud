@@ -30,13 +30,15 @@ type EnrollmentToken struct {
 type Device struct {
 	DeviceID             string     `gorm:"primaryKey;size:64" json:"device_id"`
 	APIKeyHash           string     `gorm:"uniqueIndex;size:64;not null" json:"-"`
-	DeviceInfoJSON       string     `gorm:"type:text;not null;default:'{}'" json:"-"`
-	TelemetryJSON        string     `gorm:"type:text;not null;default:'{}'" json:"-"`
-	ConfigJSON           string     `gorm:"type:text;not null;default:''" json:"-"`
-	ConfigVersion        int        `gorm:"not null;default:0" json:"config_version"`
-	ConfigUpdatedAt      *string    `gorm:"size:64" json:"config_updated_at"`
-	PendingConfigJSON    string     `gorm:"type:text;not null;default:''" json:"-"`
-	PendingConfigVersion int        `gorm:"not null;default:0" json:"-"`
+	DeviceInfoJSON            string     `gorm:"type:text;not null;default:'{}'" json:"-"`
+	TelemetryJSON             string     `gorm:"type:text;not null;default:'{}'" json:"-"`
+	ConfigJSON                string     `gorm:"type:text;not null;default:''" json:"-"`
+	SensitiveConfigEnc        string     `gorm:"type:text;not null;default:''" json:"-"`
+	ConfigVersion             int        `gorm:"not null;default:0" json:"config_version"`
+	ConfigUpdatedAt           *string    `gorm:"size:64" json:"config_updated_at"`
+	PendingConfigJSON         string     `gorm:"type:text;not null;default:''" json:"-"`
+	PendingSensitiveConfigEnc string     `gorm:"type:text;not null;default:''" json:"-"`
+	PendingConfigVersion      int        `gorm:"not null;default:0" json:"-"`
 	ForceUnenroll        bool       `gorm:"not null;default:false" json:"force_unenroll"`
 	LastSeenAt           *time.Time `gorm:"index" json:"last_seen_at"`
 	LastScreenshotAt     *time.Time `json:"last_screenshot_at"`

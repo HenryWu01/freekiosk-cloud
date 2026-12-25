@@ -5,9 +5,19 @@ export interface DeviceInfo {
   app_version?: string;
   serial_number?: string;
   capabilities?: string[];
-  form_factor?: string;
+  form_factor?: 'tablet' | 'tv' | string;
   android_id?: string;
   [key: string]: unknown;
+}
+
+export interface MediaCacheReport {
+  enabled: boolean;
+  wanted: number;
+  cached: number;
+  bytes: number;
+  partial_bytes: number;
+  last_check_at: string | null;
+  error: string | null;
 }
 
 export interface DeviceTelemetry {
@@ -17,9 +27,18 @@ export interface DeviceTelemetry {
     temperature?: number;
   };
   network?: {
-    type?: string;
-    ssid?: string;
+    wifi_ssid?: string;
+    wifi_signal_dbm?: number;
+    ethernet_connected?: boolean;
     ip_address?: string;
+    cellular_connected?: boolean;
+    cellular_carrier?: string;
+    cellular_network_type?: string;
+    cellular_signal_dbm?: number;
+    airplane_mode?: boolean;
+    // Backward compatibility with legacy mock payloads
+    ssid?: string;
+    type?: string;
     connected?: boolean;
   };
   display?: {
@@ -27,14 +46,28 @@ export interface DeviceTelemetry {
     screen_on?: boolean;
   };
   app?: {
-    version?: string;
     current_url?: string;
+    kiosk_mode?: boolean;
+    device_owner?: boolean;
+    capabilities?: string[];
+    version?: string;
     display_mode?: string;
   };
   system?: {
-    uptime?: number;
+    app_version?: string;
+    model?: string;
+    manufacturer?: string;
+    android_version?: string;
+    android_id?: string;
+    form_factor?: 'tablet' | 'tv' | string;
     free_storage_mb?: number;
     free_memory_mb?: number;
+    uptime_seconds?: number;
+    uptime?: number;
+    timezone?: string;
+    utc_offset_minutes?: number;
+    media_cache?: MediaCacheReport;
+    signage_playlist_version?: string;
   };
   [key: string]: unknown;
 }
@@ -51,6 +84,8 @@ export interface DeviceSummary {
   config_version: number;
   config_updated_at: string | null;
   has_pending_config: boolean;
+  has_pending_sensitive_config?: boolean;
+  has_sensitive_config?: boolean;
   pending_commands: number;
   has_screenshot: boolean;
 }
@@ -96,11 +131,31 @@ export interface OverviewResponse {
   history: HistoryItem[];
 }
 
+export interface SensitiveConfig {
+  pin?: string;
+  mqttPassword?: string;
+  restApiKey?: string;
+  httpBasicAuthPassword?: string;
+}
+
+export interface SensitiveConfigSummary {
+  has_mqtt_password: boolean;
+  has_rest_api_key: boolean;
+  has_http_basic_auth_password: boolean;
+  mqtt_password_masked: string;
+  rest_api_key_masked: string;
+  http_basic_auth_password_masked: string;
+}
+
 export interface DeviceConfigResponse {
   device_id: string;
   config_version: number;
   config_updated_at: string | null;
   config: Record<string, unknown> | null;
+  has_pending_config?: boolean;
+  has_pending_sensitive_config?: boolean;
+  sensitive_config_summary?: SensitiveConfigSummary;
+  sensitive_config?: SensitiveConfig | null;
 }
 
 export interface QueueUpdateResponse {

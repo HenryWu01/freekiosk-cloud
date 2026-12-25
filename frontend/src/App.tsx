@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Eye,
+  EyeOff,
   History,
   KeyRound,
   LayoutGrid,
@@ -11,7 +13,14 @@ import {
   Terminal,
   TriangleAlert,
 } from 'lucide-react';
-import { ApiError, CloudApiClient, formatClock } from './api/client';
+import {
+  ApiError,
+  CloudApiClient,
+  formatBytes,
+  formatClock,
+  formatUptime,
+  formatUtcOffset,
+} from './api/client';
 import { ApkLibraryPanel } from './components/ApkLibraryPanel';
 import { CommandsPanel } from './components/CommandsPanel';
 import { DevicesTable } from './components/DevicesTable';
@@ -27,6 +36,7 @@ import type {
   EnrollmentToken,
   NavSection,
   OverviewResponse,
+  SensitiveConfig,
   ToastMessage,
   ToastTone,
 } from './types/cloud';
@@ -67,11 +77,18 @@ export function App() {
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   // Modal states
+  const [telemetryModalDevice, setTelemetryModalDevice] = useState<DeviceSummary | null>(null);
   const [configModalDevice, setConfigModalDevice] = useState<DeviceSummary | null>(null);
   const [configData, setConfigData] = useState<DeviceConfigResponse | null>(null);
   const [configLoading, setConfigLoading] = useState<boolean>(false);
+  const [configTab, setConfigTab] = useState<'readonly' | 'sensitive' | 'push'>('readonly');
+  const [revealSecrets, setRevealSecrets] = useState<boolean>(false);
   const [configEditorText, setConfigEditorText] = useState<string>('');
-  const [showPushConfigEditor, setShowPushConfigEditor] = useState<boolean>(false);
+  const [sensPin, setSensPin] = useState<string>('');
+  const [sensMqttPwd, setSensMqttPwd] = useState<string>('');
+  const [sensRestKey, setSensRestKey] = useState<string>('');
+  const [sensBasicPwd, setSensBasicPwd] = useState<string>('');
+  const [showSensInputs, setShowSensInputs] = useState<boolean>(false);
 
   const [screenshotModalDevice, setScreenshotModalDevice] = useState<DeviceSummary | null>(null);
   const [screenshotUrl, setScreenshotUrl] = useState<string | null>(null);
@@ -199,19 +216,70 @@ export function App() {
     if (!client) return;
     setConfigModalDevice(device);
     setConfigData(null);
-    setShowPushConfigEditor(false);
+    setConfigTab('readonly');
+    setRevealSecrets(false);
+    setSensPin('');
+    setSensMqttPwd('');
+    setSensRestKey('');
+    setSensBasicPwd('');
+    setShowSensInputs(false);
     setConfigLoading(true);
     try {
-      const res = await client.getDeviceConfig(device.device_id);
+      const res = await client.getDeviceConfig(device.device_id, false);
       setConfigData(res);
-      setConfigEditorText(
-        JSON.stringify(res.config ?? {}, null, 2),
-      );
+      setConfigEditorText(JSON.stringify(res.config ?? {}, null, 2));
     } catch (err) {
       setConfigModalDevice(null);
       pushToast(err instanceof Error ? err.message : '获取配置失败', 'error');
     } finally {
       setConfigLoading(false);
+    }
+  };
+
+  const handleToggleRevealSecrets = async () => {
+    if (!client || !configModalDevice) return;
+    const next = !revealSecrets;
+    setRevealSecrets(next);
+    if (next && !configData?.sensitive_config) {
+      try {
+        const res = await client.getDeviceConfig(configModalDevice.device_id, true);
+        setConfigData(res);
+      } catch (err) {
+        setRevealSecrets(false);
+        pushToast(err instanceof Error ? err.message : '解密敏感配置失败', 'error');
+      }
+    }
+  };
+
+  const handlePushSensitiveConfig = async () => {
+    if (!client || !configModalDevice) return;
+    const sensitive: SensitiveConfig = {};
+    if (sensPin.trim()) sensitive.pin = sensPin.trim();
+    if (sensMqttPwd !== '') sensitive.mqttPassword = sensMqttPwd;
+    if (sensRestKey !== '') sensitive.restApiKey = sensRestKey;
+    if (sensBasicPwd !== '') sensitive.httpBasicAuthPassword = sensBasicPwd;
+
+    if (Object.keys(sensitive).length === 0) {
+      pushToast('请至少填写一项要更新的敏感凭据（例如新 PIN）', 'warning');
+      return;
+    }
+
+    setBusyAction('push-config');
+    try {
+      const res = await client.pushDeviceConfig(configModalDevice.device_id, {
+        sensitive_config: sensitive,
+      });
+      setConfigModalDevice(null);
+      pushToast(
+        `已加密排队单次敏感配置下发（v${res.config_version}），普通设置保持不变，应用后自动恢复 sync_action="none"`,
+        'success',
+      );
+      await loadOverview(client, { silent: true });
+    } catch (err) {
+      setConfigModalDevice(null);
+      pushToast(err instanceof Error ? err.message : '敏感配置下发失败', 'error');
+    } finally {
+      setBusyAction(null);
     }
   };
 
@@ -231,7 +299,9 @@ export function App() {
 
     setBusyAction('push-config');
     try {
-      const res = await client.pushDeviceConfig(configModalDevice.device_id, parsed);
+      const res = await client.pushDeviceConfig(configModalDevice.device_id, {
+        config: parsed,
+      });
       setConfigModalDevice(null);
       pushToast(
         `已排队单次配置下发（v${res.config_version}），应用完成后自动恢复 sync_action="none"`,
@@ -579,6 +649,7 @@ export function App() {
                 </div>
                 <DevicesTable
                   devices={devices}
+                  onInspectTelemetry={(dev) => setTelemetryModalDevice(dev)}
                   onInspectConfig={handleInspectConfig}
                   onViewScreenshot={handleViewScreenshot}
                   onRequestScreenshot={handleRequestScreenshot}
@@ -667,29 +738,249 @@ export function App() {
         </main>
       </div>
 
-      {/* Device Config Inspection & Optional One-Shot Push Modal */}
+      {/* Device Telemetry & Capabilities Inspector Modal */}
+      <ModalDialog
+        open={Boolean(telemetryModalDevice)}
+        wide
+        title={
+          telemetryModalDevice
+            ? `设备遥测详情 · ${
+                telemetryModalDevice.telemetry?.system?.model ||
+                telemetryModalDevice.device_info?.model ||
+                telemetryModalDevice.device_id.slice(0, 8)
+              }`
+            : '设备遥测详情'
+        }
+        subtitle="完整对齐 FreeKiosk CloudSyncService 心跳上报字段（系统、网络、显示、应用能力与离线缓存）。"
+        onClose={() => setTelemetryModalDevice(null)}
+        footer={
+          <div className="modal-footer-right">
+            <button
+              type="button"
+              className="btn btn--primary"
+              onClick={() => setTelemetryModalDevice(null)}
+            >
+              关闭
+            </button>
+          </div>
+        }
+      >
+        {telemetryModalDevice
+          ? (() => {
+              const t = telemetryModalDevice.telemetry || {};
+              const sys = t.system || {};
+              const net = t.network || {};
+              const app = t.app || {};
+              const disp = t.display || {};
+              const bat = t.battery;
+              const caps = Array.isArray(app.capabilities)
+                ? app.capabilities
+                : Array.isArray(telemetryModalDevice.device_info?.capabilities)
+                  ? telemetryModalDevice.device_info.capabilities
+                  : [];
+              const mc = sys.media_cache;
+              const tzOffset = formatUtcOffset(sys.utc_offset_minutes);
+
+              return (
+                <div className="section-stack">
+                  <div className="telemetry-grid">
+                    <div className="telemetry-card">
+                      <h3>系统与硬件</h3>
+                      <dl className="kv-list">
+                        <div>
+                          <dt>形态</dt>
+                          <dd>{(sys.form_factor || telemetryModalDevice.device_info?.form_factor || 'tablet') === 'tv' ? 'Android TV' : '平板 / Tablet'}</dd>
+                        </div>
+                        <div>
+                          <dt>Android ID</dt>
+                          <dd><code>{sys.android_id || telemetryModalDevice.device_info?.android_id || '—'}</code></dd>
+                        </div>
+                        <div>
+                          <dt>FreeKiosk / OS</dt>
+                          <dd className="tabular">
+                            v{sys.app_version || telemetryModalDevice.device_info?.app_version || '—'} · Android {sys.android_version || telemetryModalDevice.device_info?.android_version || '—'}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt>剩余存储 / 内存</dt>
+                          <dd className="tabular">
+                            {typeof sys.free_storage_mb === 'number' ? `${sys.free_storage_mb} MB` : '—'} / {typeof sys.free_memory_mb === 'number' ? `${sys.free_memory_mb} MB` : '—'}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt>已运行时长</dt>
+                          <dd className="tabular">{formatUptime(sys.uptime_seconds ?? sys.uptime)}</dd>
+                        </div>
+                        <div>
+                          <dt>设备时区</dt>
+                          <dd>{[sys.timezone, tzOffset].filter(Boolean).join(' ') || '—'}</dd>
+                        </div>
+                      </dl>
+                    </div>
+
+                    <div className="telemetry-card">
+                      <h3>网络与显示</h3>
+                      <dl className="kv-list">
+                        <div>
+                          <dt>Wi-Fi</dt>
+                          <dd>
+                            {net.wifi_ssid || net.ssid || '—'}
+                            {typeof net.wifi_signal_dbm === 'number' ? ` (${net.wifi_signal_dbm} dBm)` : ''}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt>IP / 以太网</dt>
+                          <dd>
+                            <code>{net.ip_address || '—'}</code> · {net.ethernet_connected ? '有线已连' : '非有线'}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt>蜂窝网络</dt>
+                          <dd>
+                            {net.cellular_connected
+                              ? `${[net.cellular_carrier, net.cellular_network_type].filter(Boolean).join(' ') || '已连接'}${typeof net.cellular_signal_dbm === 'number' ? ` (${net.cellular_signal_dbm} dBm)` : ''}`
+                              : '未连接'}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt>飞行模式</dt>
+                          <dd>{net.airplane_mode ? '已开启' : '关闭'}</dd>
+                        </div>
+                        <div>
+                          <dt>屏幕 / 亮度</dt>
+                          <dd className="tabular">
+                            {typeof disp.screen_on === 'boolean' ? (disp.screen_on ? '亮屏' : '息屏') : '—'}
+                            {typeof disp.brightness === 'number' ? ` · ${disp.brightness}%` : ''}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt>电池</dt>
+                          <dd className="tabular">
+                            {typeof bat?.level === 'number'
+                              ? `${bat.level}%${bat.charging ? '（充电中）' : ''}`
+                              : '无电池 / 外接供电'}
+                          </dd>
+                        </div>
+                      </dl>
+                    </div>
+                  </div>
+
+                  <div className="telemetry-card">
+                    <h3>运行态与实时能力集 ({caps.length})</h3>
+                    <dl className="kv-list kv-list--inline">
+                      <div>
+                        <dt>Device Owner</dt>
+                        <dd>{app.device_owner ? '是' : '否'}</dd>
+                      </div>
+                      <div>
+                        <dt>Kiosk 锁定</dt>
+                        <dd>{app.kiosk_mode ? '已启用' : '未启用'}</dd>
+                      </div>
+                      <div>
+                        <dt>当前 URL</dt>
+                        <dd><code>{app.current_url || '—'}</code></dd>
+                      </div>
+                      <div>
+                        <dt>标牌播放列表版本</dt>
+                        <dd><code>{sys.signage_playlist_version !== undefined ? (sys.signage_playlist_version || 'none') : '未启用'}</code></dd>
+                      </div>
+                    </dl>
+                    {caps.length > 0 ? (
+                      <div className="cap-tags">
+                        {caps.map((cap) => (
+                          <code key={cap} className="mono-chip">{cap}</code>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="cell-sub">暂无上报的能力标识。</p>
+                    )}
+                  </div>
+
+                  {mc ? (
+                    <div className="telemetry-card">
+                      <h3>离线媒体缓存 (media_cache)</h3>
+                      <dl className="kv-list kv-list--inline">
+                        <div>
+                          <dt>状态</dt>
+                          <dd>{mc.enabled ? '已开启' : '已关闭'}</dd>
+                        </div>
+                        <div>
+                          <dt>缓存进度</dt>
+                          <dd className="tabular">{mc.cached} / {mc.wanted} 个文件</dd>
+                        </div>
+                        <div>
+                          <dt>占用空间</dt>
+                          <dd className="tabular">{formatBytes(mc.bytes)}（断点续传 {formatBytes(mc.partial_bytes)}）</dd>
+                        </div>
+                        <div>
+                          <dt>最近检查</dt>
+                          <dd>{formatClock(mc.last_check_at)}{mc.error ? ` · 错误码 ${mc.error}` : ''}</dd>
+                        </div>
+                      </dl>
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })()
+          : null}
+      </ModalDialog>
+
+      {/* Device Config Inspection & Encrypted Sensitive Config Modal */}
       <ModalDialog
         open={Boolean(configModalDevice)}
         wide
         title={
           configModalDevice
-            ? `设备配置快照 · ${configModalDevice.device_info?.model || configModalDevice.device_id.slice(0, 8)}`
-            : '设备配置快照'
+            ? `设备配置与加密凭据 · ${configModalDevice.telemetry?.system?.model || configModalDevice.device_info?.model || configModalDevice.device_id.slice(0, 8)}`
+            : '设备配置与加密凭据'
         }
-        subtitle="默认只读展示平板通过心跳上报的本机/ADB 配置；如需临时云端覆盖，可切换单次推送模式。"
+        subtitle="普通配置与敏感凭据（AES-256-GCM 静态加密）默认仅做只读备份；如需单次远程修改，请切换下方页签。"
         onClose={() => setConfigModalDevice(null)}
         footer={
           <div className="modal-footer-row">
-            <button
-              type="button"
-              className="btn btn--secondary"
-              onClick={() => setShowPushConfigEditor((v) => !v)}
-              disabled={configLoading || Boolean(configModalDevice?.unenrolled_at)}
-            >
-              {showPushConfigEditor ? '返回只读快照' : '单次远程下发配置（可选）'}
-            </button>
+            <div className="segmented-control segmented-control--triple" role="tablist" aria-label="配置模式">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={configTab === 'readonly'}
+                className={configTab === 'readonly' ? 'segmented-control__item is-active' : 'segmented-control__item'}
+                onClick={() => setConfigTab('readonly')}
+              >
+                只读快照
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={configTab === 'sensitive'}
+                className={configTab === 'sensitive' ? 'segmented-control__item is-active' : 'segmented-control__item'}
+                disabled={configLoading || Boolean(configModalDevice?.unenrolled_at)}
+                onClick={() => setConfigTab('sensitive')}
+              >
+                加密凭据 / 改 PIN
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={configTab === 'push'}
+                className={configTab === 'push' ? 'segmented-control__item is-active' : 'segmented-control__item'}
+                disabled={configLoading || Boolean(configModalDevice?.unenrolled_at)}
+                onClick={() => setConfigTab('push')}
+              >
+                单次推送 JSON
+              </button>
+            </div>
             <div className="modal-footer-right">
-              {showPushConfigEditor ? (
+              {configTab === 'sensitive' ? (
+                <button
+                  type="button"
+                  className="btn btn--primary"
+                  disabled={busyAction === 'push-config'}
+                  onClick={handlePushSensitiveConfig}
+                >
+                  {busyAction === 'push-config' ? '正在加密排队...' : '下发敏感凭据'}
+                </button>
+              ) : null}
+              {configTab === 'push' ? (
                 <button
                   type="button"
                   className="btn btn--primary"
@@ -712,7 +1003,93 @@ export function App() {
       >
         {configLoading ? (
           <p className="cell-sub">正在读取设备配置快照...</p>
-        ) : showPushConfigEditor ? (
+        ) : configTab === 'sensitive' ? (
+          <div className="section-stack">
+            <div className="inline-callout">
+              <span>
+                留空的字段不会改动设备原有值；只填写敏感凭据时，后端会自动回带设备最新普通配置，避免清空 ADB 或本机设置。
+              </span>
+              <button
+                type="button"
+                className="btn btn--ghost btn--sm"
+                onClick={() => setShowSensInputs((v) => !v)}
+              >
+                {showSensInputs ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
+                {showSensInputs ? '隐藏明文' : '显示明文'}
+              </button>
+            </div>
+
+            <div className="form-grid">
+              <div className="field">
+                <label htmlFor="sens-pin">远程重置管理 PIN（单向下发）</label>
+                <span id="sens-pin-hint" className="field__hint">
+                  客户端永不上报 PIN，仅支持从云端单向覆盖写入设备 Keystore
+                </span>
+                <input
+                  id="sens-pin"
+                  type={showSensInputs ? 'text' : 'password'}
+                  value={sensPin}
+                  onChange={(e) => setSensPin(e.target.value)}
+                  autoComplete="new-password"
+                  placeholder="留空则保持原 PIN"
+                  aria-describedby="sens-pin-hint"
+                  aria-invalid="false"
+                />
+              </div>
+
+              <div className="field">
+                <label htmlFor="sens-mqtt">MQTT 密码 (mqttPassword)</label>
+                <span id="sens-mqtt-hint" className="field__hint">
+                  当前上报：{configData?.sensitive_config_summary?.has_mqtt_password ? configData.sensitive_config_summary.mqtt_password_masked : '未设置'}
+                </span>
+                <input
+                  id="sens-mqtt"
+                  type={showSensInputs ? 'text' : 'password'}
+                  value={sensMqttPwd}
+                  onChange={(e) => setSensMqttPwd(e.target.value)}
+                  autoComplete="new-password"
+                  placeholder="留空则保持不变"
+                  aria-describedby="sens-mqtt-hint"
+                  aria-invalid="false"
+                />
+              </div>
+
+              <div className="field">
+                <label htmlFor="sens-rest">本地 REST API Key (restApiKey)</label>
+                <span id="sens-rest-hint" className="field__hint">
+                  当前上报：{configData?.sensitive_config_summary?.has_rest_api_key ? configData.sensitive_config_summary.rest_api_key_masked : '未设置'}
+                </span>
+                <input
+                  id="sens-rest"
+                  type={showSensInputs ? 'text' : 'password'}
+                  value={sensRestKey}
+                  onChange={(e) => setSensRestKey(e.target.value)}
+                  autoComplete="new-password"
+                  placeholder="留空则保持不变"
+                  aria-describedby="sens-rest-hint"
+                  aria-invalid="false"
+                />
+              </div>
+
+              <div className="field">
+                <label htmlFor="sens-basic">HTTP Basic Auth 密码 (httpBasicAuthPassword)</label>
+                <span id="sens-basic-hint" className="field__hint">
+                  当前上报：{configData?.sensitive_config_summary?.has_http_basic_auth_password ? configData.sensitive_config_summary.http_basic_auth_password_masked : '未设置'}
+                </span>
+                <input
+                  id="sens-basic"
+                  type={showSensInputs ? 'text' : 'password'}
+                  value={sensBasicPwd}
+                  onChange={(e) => setSensBasicPwd(e.target.value)}
+                  autoComplete="new-password"
+                  placeholder="留空则保持不变"
+                  aria-describedby="sens-basic-hint"
+                  aria-invalid="false"
+                />
+              </div>
+            </div>
+          </div>
+        ) : configTab === 'push' ? (
           <div className="field">
             <label htmlFor="oneshot-config-json">单次覆盖配置 JSON</label>
             <span id="oneshot-config-hint" className="field__hint">
@@ -732,7 +1109,61 @@ export function App() {
             <div className="meta-bar">
               <span>配置版本：v{configData?.config_version ?? 0}</span>
               <span>上报时间：{formatClock(configData?.config_updated_at)}</span>
+              {configData?.has_pending_sensitive_config ? (
+                <span className="status-badge status-badge--blue">有待下发的加密凭据</span>
+              ) : null}
             </div>
+
+            <div className="telemetry-card">
+              <div className="secret-head">
+                <h3>已加密备份的敏感凭据 (AES-256-GCM)</h3>
+                <button
+                  type="button"
+                  className="btn btn--ghost btn--sm"
+                  onClick={() => void handleToggleRevealSecrets()}
+                >
+                  {revealSecrets ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
+                  {revealSecrets ? '隐藏明文' : '解密查看'}
+                </button>
+              </div>
+              <dl className="kv-list kv-list--inline">
+                <div>
+                  <dt>MQTT 密码</dt>
+                  <dd>
+                    <code>
+                      {revealSecrets
+                        ? configData?.sensitive_config?.mqttPassword || '未设置'
+                        : configData?.sensitive_config_summary?.mqtt_password_masked || '未设置'}
+                    </code>
+                  </dd>
+                </div>
+                <div>
+                  <dt>REST API Key</dt>
+                  <dd>
+                    <code>
+                      {revealSecrets
+                        ? configData?.sensitive_config?.restApiKey || '未设置'
+                        : configData?.sensitive_config_summary?.rest_api_key_masked || '未设置'}
+                    </code>
+                  </dd>
+                </div>
+                <div>
+                  <dt>HTTP Basic Auth</dt>
+                  <dd>
+                    <code>
+                      {revealSecrets
+                        ? configData?.sensitive_config?.httpBasicAuthPassword || '未设置'
+                        : configData?.sensitive_config_summary?.http_basic_auth_password_masked || '未设置'}
+                    </code>
+                  </dd>
+                </div>
+                <div>
+                  <dt>管理 PIN</dt>
+                  <dd className="cell-sub">设备永不上报（可在「加密凭据 / 改 PIN」中单向重置）</dd>
+                </div>
+              </dl>
+            </div>
+
             <pre className="code-block code-block--tall">
               <code>
                 {configData?.config

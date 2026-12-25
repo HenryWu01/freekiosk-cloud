@@ -88,10 +88,7 @@ func Overview(r *web.Request) *web.Response {
 		})
 	}
 	for _, c := range commands {
-		detail := c.ParamsJSON
-		if detail == "" {
-			detail = "{}"
-		}
+		detail := maskSensitiveParamsJSON(c.Type, c.ParamsJSON)
 		history = append(history, historyItem{
 			ID:           c.ID,
 			Kind:         c.Type,
@@ -202,16 +199,43 @@ func GetDeviceConfig(r *web.Request) *web.Response {
 		return jsonErr(http.StatusNotFound, "Device not found")
 	}
 
+	reveal := r.URL.Query().Get("reveal_secrets") == "1" || strings.EqualFold(r.URL.Query().Get("reveal_secrets"), "true")
+
+	var decrypted map[string]any
+	if dev.SensitiveConfigEnc != "" {
+		if dec, err := svc.DecryptJSONMap(dev.SensitiveConfigEnc); err == nil {
+			decrypted = dec
+		}
+	}
+
+	summary := map[string]any{
+		"has_mqtt_password":             hasNonEmptyKey(decrypted, "mqttPassword"),
+		"has_rest_api_key":              hasNonEmptyKey(decrypted, "restApiKey"),
+		"has_http_basic_auth_password":  hasNonEmptyKey(decrypted, "httpBasicAuthPassword"),
+		"mqtt_password_masked":          maskSecretValue(decrypted, "mqttPassword"),
+		"rest_api_key_masked":           maskSecretValue(decrypted, "restApiKey"),
+		"http_basic_auth_password_masked": maskSecretValue(decrypted, "httpBasicAuthPassword"),
+	}
+
+	var revealed any
+	if reveal && len(decrypted) > 0 {
+		revealed = decrypted
+	}
+
 	return jsonRes(http.StatusOK, map[string]any{
-		"device_id":         dev.DeviceID,
-		"config_version":    dev.ConfigVersion,
-		"config_updated_at": dev.ConfigUpdatedAt,
-		"config":            services.DecodeJSONAny(dev.ConfigJSON),
+		"device_id":                    dev.DeviceID,
+		"config_version":               dev.ConfigVersion,
+		"config_updated_at":            dev.ConfigUpdatedAt,
+		"config":                       services.DecodeJSONAny(dev.ConfigJSON),
+		"has_pending_config":           dev.PendingConfigJSON != "",
+		"has_pending_sensitive_config": dev.PendingSensitiveConfigEnc != "",
+		"sensitive_config_summary":     summary,
+		"sensitive_config":             revealed,
 	})
 }
 
 // PushDeviceConfig handles POST /admin/devices/{deviceId}/config
-// Optional one-shot remote config push; normal heartbeats remain sync_action: "none".
+// Optional one-shot remote config / sensitive_config push; normal heartbeats remain sync_action: "none".
 func PushDeviceConfig(r *web.Request) *web.Response {
 	svc := services.From(r)
 	deviceID := r.PathValue("deviceId")
@@ -222,7 +246,8 @@ func PushDeviceConfig(r *web.Request) *web.Response {
 	}
 
 	var body struct {
-		Config map[string]any `json:"config"`
+		Config          map[string]any `json:"config"`
+		SensitiveConfig map[string]any `json:"sensitive_config"`
 	}
 	if err := decodeOptionalJSONBody(r, &body); err != nil {
 		var webErr *web.Error
@@ -231,11 +256,22 @@ func PushDeviceConfig(r *web.Request) *web.Response {
 		}
 		return jsonErr(http.StatusBadRequest, "Invalid JSON body")
 	}
-	if body.Config == nil {
-		return jsonErr(http.StatusBadRequest, "Missing config object")
+
+	cleanSens := sanitizeSensitiveConfig(body.SensitiveConfig, true)
+	if body.Config == nil && len(cleanSens) == 0 {
+		return jsonErr(http.StatusBadRequest, "Provide config and/or sensitive_config object")
 	}
 
-	dev.PendingConfigJSON = services.EncodeJSON(body.Config)
+	if body.Config != nil {
+		dev.PendingConfigJSON = services.EncodeJSON(body.Config)
+	}
+	if len(cleanSens) > 0 {
+		enc, err := svc.EncryptJSON(cleanSens)
+		if err != nil {
+			return jsonErr(http.StatusInternalServerError, "Failed to encrypt sensitive_config")
+		}
+		dev.PendingSensitiveConfigEnc = enc
+	}
 	dev.PendingConfigVersion = dev.ConfigVersion + 1
 	dev.UpdatedAt = time.Now().UTC()
 	if err := svc.DB.Save(&dev).Error; err != nil {
@@ -520,6 +556,53 @@ func QueueCommands(r *web.Request) *web.Response {
 	if params == nil {
 		params = map[string]any{}
 	}
+
+	// Protocol alignment & parameter validation matching CloudCommandService.ts
+	switch cmdType {
+	case "launch_app":
+		// CloudCommandService reads params.package_name; normalize legacy "package" alias too.
+		pkg, _ := params["package_name"].(string)
+		if strings.TrimSpace(pkg) == "" {
+			if legacy, ok := params["package"].(string); ok && strings.TrimSpace(legacy) != "" {
+				pkg = strings.TrimSpace(legacy)
+				params["package_name"] = pkg
+				delete(params, "package")
+			}
+		}
+		if !services.IsValidPackageName(strings.TrimSpace(pkg)) {
+			return jsonErr(http.StatusBadRequest, "launch_app requires a valid params.package_name")
+		}
+		params["package_name"] = strings.TrimSpace(pkg)
+	case "add_wifi_network":
+		ssid, _ := params["ssid"].(string)
+		if strings.TrimSpace(ssid) == "" {
+			return jsonErr(http.StatusBadRequest, "add_wifi_network requires params.ssid")
+		}
+		params["ssid"] = strings.TrimSpace(ssid)
+	case "play_sound":
+		soundURL, _ := params["url"].(string)
+		if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(soundURL)), "http://") &&
+			!strings.HasPrefix(strings.ToLower(strings.TrimSpace(soundURL)), "https://") {
+			return jsonErr(http.StatusBadRequest, "play_sound requires a valid http(s) params.url")
+		}
+		params["url"] = strings.TrimSpace(soundURL)
+	case "toast":
+		msg, _ := params["message"].(string)
+		if strings.TrimSpace(msg) == "" {
+			return jsonErr(http.StatusBadRequest, "toast requires params.message")
+		}
+	case "speak":
+		txt, _ := params["text"].(string)
+		if strings.TrimSpace(txt) == "" {
+			return jsonErr(http.StatusBadRequest, "speak requires params.text")
+		}
+	case "execute_js":
+		code, _ := params["code"].(string)
+		if strings.TrimSpace(code) == "" {
+			return jsonErr(http.StatusBadRequest, "execute_js requires params.code")
+		}
+	}
+
 	paramsJSON := services.EncodeJSON(params)
 
 	created := make([]models.DeviceCommand, 0, len(targetIDs))
@@ -549,4 +632,37 @@ func QueueCommands(r *web.Request) *web.Response {
 		"queued":   len(created),
 		"commands": created,
 	})
+}
+
+func hasNonEmptyKey(m map[string]any, key string) bool {
+	if m == nil {
+		return false
+	}
+	s, ok := m[key].(string)
+	return ok && s != ""
+}
+
+func maskSecretValue(m map[string]any, key string) string {
+	if !hasNonEmptyKey(m, key) {
+		return ""
+	}
+	s := m[key].(string)
+	if len(s) <= 4 {
+		return "••••"
+	}
+	return s[:2] + "••••" + s[len(s)-2:]
+}
+
+func maskSensitiveParamsJSON(cmdType, raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return "{}"
+	}
+	if cmdType != "add_wifi_network" {
+		return raw
+	}
+	m := services.DecodeJSONMap(raw)
+	if pw, ok := m["password"].(string); ok && pw != "" {
+		m["password"] = "••••••"
+	}
+	return services.EncodeJSON(m)
 }

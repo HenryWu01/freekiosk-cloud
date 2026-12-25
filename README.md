@@ -82,6 +82,7 @@ npm run dev
 | `DATA_DIR` | `./data` | Root directory for `cloud.db`, `apks/`, and `screenshots/` |
 | `DB_PATH` | `<DATA_DIR>/cloud.db` | Custom SQLite database path |
 | `ADMIN_TOKEN` | auto-generated & persisted | Bearer token required for `/admin/*` and Admin Console login |
+| `ENCRYPTION_KEY` | auto-generated & persisted | 32-byte hex/base64 key (or passphrase) used for AES-256-GCM encryption of `sensitive_config` |
 | `ORG_NAME` | `FreeKiosk Local Cloud` | Organization name returned on device enrollment |
 | `PUBLIC_BASE_URL` | inferred from request | External URL used to construct APK `download_url` (set `https://...` behind reverse proxy) |
 | `TLS_CERT` / `TLS_KEY` | empty | Optional PEM cert/key paths to serve native HTTPS directly |

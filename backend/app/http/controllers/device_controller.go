@@ -154,6 +154,19 @@ func Heartbeat(r *web.Request) *web.Response {
 			dev.ConfigJSON = services.EncodeJSON(cfgMap)
 		}
 	}
+	if sensVal, ok := body["sensitive_config"]; ok {
+		if sensMap, ok := sensVal.(map[string]any); ok {
+			// Device never exports PIN; persist reported secrets encrypted at rest with AES-256-GCM.
+			clean := sanitizeSensitiveConfig(sensMap, false)
+			if len(clean) > 0 {
+				if enc, err := svc.EncryptJSON(clean); err == nil {
+					dev.SensitiveConfigEnc = enc
+				}
+			} else {
+				dev.SensitiveConfigEnc = ""
+			}
+		}
+	}
 	if updatedStr, ok := body["config_updated_at"].(string); ok && updatedStr != "" {
 		dev.ConfigUpdatedAt = &updatedStr
 	}
@@ -164,24 +177,39 @@ func Heartbeat(r *web.Request) *web.Response {
 	}
 	dev.ConfigVersion = reportedVersion
 
-	// Clear optional one-shot pending config once device confirms applying it
-	if dev.PendingConfigJSON != "" {
+	// Clear optional one-shot pending config/sensitive_config once device confirms applying it
+	if dev.PendingConfigJSON != "" || dev.PendingSensitiveConfigEnc != "" {
 		targetVer := dev.PendingConfigVersion
 		if targetVer < 1 {
 			targetVer = 1
 		}
 		if reportedVersion >= targetVer {
 			dev.PendingConfigJSON = ""
+			dev.PendingSensitiveConfigEnc = ""
 		}
 	}
 
-	shouldApplyConfig := dev.PendingConfigJSON != ""
+	shouldApplyConfig := dev.PendingConfigJSON != "" || dev.PendingSensitiveConfigEnc != ""
 	var pendingConfig any
+	var pendingSensitive any
 	syncAction := "none"
 	respConfigVersion := reportedVersion
 	if shouldApplyConfig {
 		syncAction = "apply"
-		pendingConfig = services.DecodeJSONAny(dev.PendingConfigJSON)
+		if dev.PendingConfigJSON != "" {
+			pendingConfig = services.DecodeJSONAny(dev.PendingConfigJSON)
+		} else if dev.ConfigJSON != "" {
+			// CloudSyncService.ts requires `data.config` to be truthy to apply `sensitive_config`.
+			// Echo the device's own last reported config so non-sensitive settings stay untouched.
+			pendingConfig = services.DecodeJSONAny(dev.ConfigJSON)
+		} else {
+			pendingConfig = map[string]any{}
+		}
+		if dev.PendingSensitiveConfigEnc != "" {
+			if dec, err := svc.DecryptJSONMap(dev.PendingSensitiveConfigEnc); err == nil && len(dec) > 0 {
+				pendingSensitive = dec
+			}
+		}
 		respConfigVersion = dev.PendingConfigVersion
 	}
 
@@ -202,10 +230,39 @@ func Heartbeat(r *web.Request) *web.Response {
 		"server_time":      services.FormatTime(now),
 		"sync_action":      syncAction,
 		"config":           pendingConfig,
-		"sensitive_config": nil,
+		"sensitive_config": pendingSensitive,
 		"config_version":   respConfigVersion,
 		"force_unenroll":   forceUnenroll,
 	})
+}
+
+func sanitizeSensitiveConfig(in map[string]any, allowPin bool) map[string]any {
+	out := map[string]any{}
+	if in == nil {
+		return out
+	}
+	allowed := []string{"mqttPassword", "restApiKey", "httpBasicAuthPassword"}
+	if allowPin {
+		allowed = append([]string{"pin"}, allowed...)
+	}
+	for _, key := range allowed {
+		val, exists := in[key]
+		if !exists || val == nil {
+			continue
+		}
+		str, ok := val.(string)
+		if !ok {
+			continue
+		}
+		if key == "pin" && strings.TrimSpace(str) == "" {
+			continue
+		}
+		if !allowPin && str == "" {
+			continue
+		}
+		out[key] = str
+	}
+	return out
 }
 
 // Updates handles GET /api/v1/devices/{deviceId}/updates/

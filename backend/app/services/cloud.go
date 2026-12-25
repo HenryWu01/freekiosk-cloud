@@ -2,9 +2,12 @@ package services
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -63,6 +66,7 @@ type Options struct {
 	DataDir         string
 	DBPath          string
 	AdminToken      string
+	EncryptionKey   string
 	OrgName         string
 	PublicBaseURL   string
 	IsNativeTLS     bool
@@ -87,11 +91,13 @@ type DeviceSummary struct {
 	ForceUnenroll    bool           `json:"force_unenroll"`
 	DeviceInfo       map[string]any `json:"device_info"`
 	Telemetry        map[string]any `json:"telemetry"`
-	ConfigVersion    int            `json:"config_version"`
-	ConfigUpdatedAt  *string        `json:"config_updated_at"`
-	HasPendingConfig bool           `json:"has_pending_config"`
-	PendingCommands  int            `json:"pending_commands"`
-	HasScreenshot    bool           `json:"has_screenshot"`
+	ConfigVersion             int            `json:"config_version"`
+	ConfigUpdatedAt           *string        `json:"config_updated_at"`
+	HasPendingConfig          bool           `json:"has_pending_config"`
+	HasPendingSensitiveConfig bool           `json:"has_pending_sensitive_config"`
+	HasSensitiveConfig        bool           `json:"has_sensitive_config"`
+	PendingCommands           int            `json:"pending_commands"`
+	HasScreenshot             bool           `json:"has_screenshot"`
 }
 
 // CloudService coordinates GORM persistence, APK/screenshot file storage, and FreeKiosk auth.
@@ -106,6 +112,7 @@ type CloudService struct {
 	PublicBaseURL   string
 	IsNativeTLS     bool
 	FrontendDistDir string
+	encKey          []byte
 }
 
 // From retrieves the registered CloudService from a Laravel Go request/application context.
@@ -185,6 +192,18 @@ func NewCloudService(opts Options) (*CloudService, error) {
 	}
 	svc.AdminToken = adminToken
 	svc.OrgName = orgName
+
+	encKeyRaw, err := svc.loadOrCreateSetting("encryption_key", strings.TrimSpace(opts.EncryptionKey), func() string {
+		return RandomHex(32)
+	})
+	if err != nil {
+		return nil, err
+	}
+	encKey, err := decodeEncryptionKey(encKeyRaw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid ENCRYPTION_KEY: %w", err)
+	}
+	svc.encKey = encKey
 
 	return svc, nil
 }
@@ -355,12 +374,98 @@ func (s *CloudService) SanitizeDeviceForAdmin(dev *models.Device) DeviceSummary 
 		ForceUnenroll:    dev.ForceUnenroll,
 		DeviceInfo:       DecodeJSONMap(dev.DeviceInfoJSON),
 		Telemetry:        DecodeJSONMap(dev.TelemetryJSON),
-		ConfigVersion:    dev.ConfigVersion,
-		ConfigUpdatedAt:  dev.ConfigUpdatedAt,
-		HasPendingConfig: dev.PendingConfigJSON != "",
-		PendingCommands:  s.PendingCountFor(dev.DeviceID),
-		HasScreenshot:    screenshotErr == nil,
+		ConfigVersion:             dev.ConfigVersion,
+		ConfigUpdatedAt:           dev.ConfigUpdatedAt,
+		HasPendingConfig:          dev.PendingConfigJSON != "" || dev.PendingSensitiveConfigEnc != "",
+		HasPendingSensitiveConfig: dev.PendingSensitiveConfigEnc != "",
+		HasSensitiveConfig:        dev.SensitiveConfigEnc != "",
+		PendingCommands:           s.PendingCountFor(dev.DeviceID),
+		HasScreenshot:             screenshotErr == nil,
 	}
+}
+
+const encPrefix = "enc:v1:"
+
+func decodeEncryptionKey(raw string) ([]byte, error) {
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "base64:") {
+		key, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(trimmed, "base64:"))
+		if err != nil {
+			return nil, err
+		}
+		if len(key) != 32 {
+			return nil, fmt.Errorf("expected 32-byte key, got %d bytes", len(key))
+		}
+		return key, nil
+	}
+	if len(trimmed) == 64 {
+		if key, err := hex.DecodeString(trimmed); err == nil && len(key) == 32 {
+			return key, nil
+		}
+	}
+	// Derive deterministic 32-byte key if user supplied an arbitrary passphrase
+	sum := sha256.Sum256([]byte(trimmed))
+	return sum[:], nil
+}
+
+// EncryptJSON encrypts a JSON-serializable payload with AES-256-GCM.
+func (s *CloudService) EncryptJSON(v any) (string, error) {
+	if v == nil {
+		return "", nil
+	}
+	plaintext, err := json.Marshal(v)
+	if err != nil {
+		return "", err
+	}
+	block, err := aes.NewCipher(s.encKey)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return "", err
+	}
+	sealed := gcm.Seal(nonce, nonce, plaintext, nil)
+	return encPrefix + base64.StdEncoding.EncodeToString(sealed), nil
+}
+
+// DecryptJSONMap decrypts an AES-256-GCM payload back into a map[string]any.
+func (s *CloudService) DecryptJSONMap(ciphertext string) (map[string]any, error) {
+	if strings.TrimSpace(ciphertext) == "" {
+		return nil, nil
+	}
+	if !strings.HasPrefix(ciphertext, encPrefix) {
+		return nil, errors.New("unsupported ciphertext format")
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(ciphertext, encPrefix))
+	if err != nil {
+		return nil, err
+	}
+	block, err := aes.NewCipher(s.encKey)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	nonceSize := gcm.NonceSize()
+	if len(raw) < nonceSize {
+		return nil, errors.New("ciphertext too short")
+	}
+	plaintext, err := gcm.Open(nil, raw[:nonceSize], raw[nonceSize:], nil)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{}
+	if err := json.Unmarshal(plaintext, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // ListAPKs scans the managed APKs directory and computes size/SHA-256 metadata.

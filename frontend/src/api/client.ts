@@ -4,6 +4,7 @@ import type {
   EnrollmentToken,
   OverviewResponse,
   QueueUpdateResponse,
+  SensitiveConfig,
 } from '../types/cloud';
 
 export class ApiError extends Error {
@@ -81,22 +82,29 @@ export class CloudApiClient {
     });
   }
 
-  getDeviceConfig(deviceId: string): Promise<DeviceConfigResponse> {
+  getDeviceConfig(
+    deviceId: string,
+    revealSecrets = false,
+  ): Promise<DeviceConfigResponse> {
+    const qs = revealSecrets ? '?reveal_secrets=1' : '';
     return this.requestJSON<DeviceConfigResponse>(
-      `/admin/devices/${encodeURIComponent(deviceId)}/config`,
+      `/admin/devices/${encodeURIComponent(deviceId)}/config${qs}`,
     );
   }
 
   pushDeviceConfig(
     deviceId: string,
-    config: Record<string, unknown>,
+    payload: {
+      config?: Record<string, unknown>;
+      sensitive_config?: SensitiveConfig;
+    },
   ): Promise<{ status: string; config_version: number }> {
     return this.requestJSON(
       `/admin/devices/${encodeURIComponent(deviceId)}/config`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ config }),
+        body: JSON.stringify(payload),
       },
     );
   }
@@ -216,4 +224,25 @@ export function formatClock(iso: string | null | undefined): string {
     minute: '2-digit',
     second: '2-digit',
   });
+}
+
+export function formatUptime(seconds: number | undefined): string {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) {
+    return '—';
+  }
+  const days = Math.floor(seconds / 86400);
+  const hours = Math.floor((seconds % 86400) / 3600);
+  const mins = Math.floor((seconds % 3600) / 60);
+  if (days > 0) return `${days} 天 ${hours} 小时`;
+  if (hours > 0) return `${hours} 小时 ${mins} 分钟`;
+  return `${mins} 分钟`;
+}
+
+export function formatUtcOffset(minutes: number | undefined): string {
+  if (typeof minutes !== 'number' || !Number.isFinite(minutes)) return '';
+  const sign = minutes >= 0 ? '+' : '-';
+  const abs = Math.abs(minutes);
+  const hh = String(Math.floor(abs / 60)).padStart(2, '0');
+  const mm = String(abs % 60).padStart(2, '0');
+  return `UTC${sign}${hh}:${mm}`;
 }

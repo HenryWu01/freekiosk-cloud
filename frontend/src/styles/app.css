@@ -834,6 +834,10 @@ select:disabled {
   gap: 3px;
 }
 
+.segmented-control--triple {
+  grid-template-columns: repeat(3, auto);
+}
+
 .segmented-control__item {
   appearance: none;
   border: 0;
@@ -1064,9 +1068,9 @@ select:disabled {
 
 /* Column label mappings for @container stacked mobile layout */
 .data-table--devices {
-  --label-2: '在线状态';
-  --label-3: '应用与系统版本';
-  --label-4: '静默 OTA 能力';
+  --label-2: '在线与屏幕';
+  --label-3: '版本与资源';
+  --label-4: '权限与配置';
   --label-5: '电量与网络';
   --label-6: '待执行';
   --label-7: '操作';
@@ -1169,6 +1173,132 @@ select:disabled {
 .device-cell__name {
   font-weight: 600;
   color: var(--ink-primary);
+}
+
+.device-cell__meta {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+}
+
+.form-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--brand-blue-deep);
+  background: var(--bg-tint);
+  padding: 0.05rem 0.4rem;
+  border-radius: 4px;
+}
+
+.badge-stack {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.2rem;
+}
+
+.telemetry-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  margin-top: 0.15rem;
+}
+
+.text-warn {
+  color: var(--status-warn);
+}
+
+.telemetry-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+}
+
+.telemetry-card {
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: #fafcff;
+  padding: 0.9rem 1rem;
+}
+
+.telemetry-card h3 {
+  margin: 0 0 0.65rem;
+  font-size: 0.875rem;
+  font-weight: 700;
+  color: var(--brand-blue-deep);
+}
+
+.secret-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.65rem;
+}
+
+.secret-head h3 {
+  margin: 0;
+}
+
+.kv-list {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.kv-list > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.75rem;
+  font-size: 0.8125rem;
+  border-bottom: 1px dashed var(--border-hairline);
+  padding-bottom: 0.35rem;
+}
+
+.kv-list > div:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+
+.kv-list dt {
+  color: var(--ink-muted);
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.kv-list dd {
+  margin: 0;
+  color: var(--ink-primary);
+  text-align: right;
+  word-break: break-all;
+}
+
+.kv-list--inline {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.55rem 1rem;
+}
+
+.kv-list--inline > div {
+  flex-direction: column;
+  gap: 0.1rem;
+}
+
+.kv-list--inline dd {
+  text-align: left;
+}
+
+.cap-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-top: 0.75rem;
 }
 
 .mono-chip {
@@ -1596,7 +1726,9 @@ dialog::backdrop {
   }
 
   .two-col-grid,
-  .form-grid {
+  .form-grid,
+  .telemetry-grid,
+  .kv-list--inline {
     grid-template-columns: 1fr;
   }
 
