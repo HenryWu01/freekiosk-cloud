@@ -216,7 +216,8 @@ func (s *CloudService) EvaluateAlerts(now time.Time) []models.AlertEvent {
 		}
 
 		// 1. Offline detection (state transition online -> offline)
-		if now.Sub(*dev.LastSeenAt) >= offlineCutoff {
+		// A live device WebSocket counts as online even between HTTP telemetry heartbeats.
+		if !s.WSHub.IsDeviceConnected(dev.DeviceID) && now.Sub(*dev.LastSeenAt) >= offlineCutoff {
 			if dev.LastOnlineState != "offline" {
 				dev.LastOnlineState = "offline"
 				_ = s.DB.Model(dev).Update("last_online_state", "offline").Error
@@ -318,6 +319,11 @@ func (s *CloudService) DispatchAlert(deviceID, deviceName, ruleType, severity, m
 		"severity":  severity,
 		"delivered": delivered,
 		"failed":    failed,
+	})
+	s.WSHub.BroadcastAdmin("alert.triggered", deviceID, map[string]any{
+		"rule_type": ruleType,
+		"severity":  severity,
+		"message":   message,
 	})
 	return evt
 }

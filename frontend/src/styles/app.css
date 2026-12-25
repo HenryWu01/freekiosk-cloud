@@ -1344,6 +1344,42 @@ select:disabled {
   border-radius: 4px;
 }
 
+.transport-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 0.1rem 0.42rem;
+  border-radius: 999px;
+  background: #eef3f9;
+  color: var(--ink-muted);
+}
+
+.transport-chip--ws {
+  background: #e4f0ff;
+  color: var(--brand-blue-deep);
+}
+
+.ws-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--status-online);
+  box-shadow: 0 0 0 3px rgba(13, 138, 95, 0.18);
+  animation: ws-pulse 2.2s ease-in-out infinite;
+}
+
+@keyframes ws-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
 .color-picker-row {
   display: flex;
   align-items: center;
@@ -2091,7 +2127,8 @@ dialog::backdrop {
 
 @media (prefers-reduced-motion: reduce) {
   .toast-card[popover],
-  .is-spinning {
+  .is-spinning,
+  .ws-dot {
     transition: none;
     animation: none;
   }

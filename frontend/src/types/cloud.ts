@@ -117,6 +117,8 @@ export interface DeviceSummary {
   created_at: string;
   last_seen_at: string | null;
   online: boolean;
+  ws_connected?: boolean;
+  transport?: 'websocket' | 'http' | string;
   unenrolled_at: string | null;
   force_unenroll: boolean;
   device_info: DeviceInfo;
@@ -191,6 +193,9 @@ export interface OverviewResponse {
   public_base_url: string;
   https_ready: boolean;
   server_time: string;
+  ws_enabled?: boolean;
+  ws_connected_devices?: number;
+  ws_connected_admins?: number;
   devices: DeviceSummary[];
   groups: GroupSummary[];
   profiles: ProfileSummary[];
@@ -337,6 +342,7 @@ export interface AuditLogItem {
 
 export interface QueueUpdateResponse {
   queued: number;
+  ws_notified?: number;
   download_url_preview: string;
   warning: string | null;
 }

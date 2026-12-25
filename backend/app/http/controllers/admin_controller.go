@@ -128,11 +128,14 @@ func Overview(r *web.Request) *web.Response {
 	}
 
 	return jsonRes(http.StatusOK, map[string]any{
-		"organization_name": svc.OrgName,
-		"public_base_url":   baseURL,
-		"https_ready":       strings.HasPrefix(strings.ToLower(baseURL), "https://"),
-		"server_time":       services.FormatTime(time.Now().UTC()),
-		"devices":           deviceSummaries,
+		"organization_name":    svc.OrgName,
+		"public_base_url":      baseURL,
+		"https_ready":          strings.HasPrefix(strings.ToLower(baseURL), "https://"),
+		"server_time":          services.FormatTime(time.Now().UTC()),
+		"ws_enabled":           true,
+		"ws_connected_devices": svc.WSHub.ConnectedDeviceCount(),
+		"ws_connected_admins":  svc.WSHub.ConnectedAdminCount(),
+		"devices":              deviceSummaries,
 		"groups":            svc.ListGroups(),
 		"profiles":          svc.ListProfiles(),
 		"tokens":            tokens,
@@ -374,11 +377,20 @@ func PushDeviceConfig(r *web.Request) *web.Response {
 		"sensitive_fields":     sensKeys,
 		"converted_flat_keys":  convertedCount,
 	})
+	wsNotified := svc.WSHub.NotifyDevice(dev.DeviceID, "sync_now", map[string]any{
+		"reason":         pushKind,
+		"config_version": dev.PendingConfigVersion,
+	})
+	svc.WSHub.BroadcastAdmin("config.queued", dev.DeviceID, map[string]any{
+		"config_version": dev.PendingConfigVersion,
+		"ws_notified":    wsNotified,
+	})
 
 	return jsonRes(http.StatusOK, map[string]any{
 		"status":              "queued",
 		"config_version":      dev.PendingConfigVersion,
 		"converted_flat_keys": convertedCount,
+		"ws_notified":         wsNotified,
 	})
 }
 
@@ -398,6 +410,8 @@ func ForceUnenrollDevice(r *web.Request) *web.Response {
 		return jsonErr(http.StatusInternalServerError, "Failed to queue force unenroll")
 	}
 	svc.RecordAudit("admin", "device", "device.force_unenroll", dev.DeviceID, fmt.Sprintf("排队强制解绑设备 %s", services.DeviceDisplayName(&dev)), nil)
+	svc.WSHub.NotifyDevice(dev.DeviceID, "sync_now", map[string]any{"reason": "force_unenroll"})
+	svc.WSHub.BroadcastAdmin("device.force_unenroll", dev.DeviceID, nil)
 	return jsonRes(http.StatusOK, map[string]any{"status": "queued"})
 }
 
@@ -416,7 +430,9 @@ func DeleteDevice(r *web.Request) *web.Response {
 		return nil
 	})
 	_ = os.Remove(svc.ScreenshotPath(deviceID))
+	svc.WSHub.DisconnectDevice(deviceID, "device deleted")
 	svc.RecordAudit("admin", "device", "device.deleted", deviceID, fmt.Sprintf("删除设备记录 %s", deviceID), nil)
+	svc.WSHub.BroadcastAdmin("device.deleted", deviceID, nil)
 	return jsonRes(http.StatusOK, map[string]any{"status": "deleted"})
 }
 
@@ -616,9 +632,18 @@ func QueueUpdates(r *web.Request) *web.Response {
 		"package_name": pkg,
 		"queued":       len(created),
 	})
+	wsNotified := svc.WSHub.NotifyDevices(targetIDs, "poll_updates", map[string]any{
+		"package_name": pkg,
+	})
+	svc.WSHub.BroadcastAdmin("ota.queued", target, map[string]any{
+		"package_name": pkg,
+		"queued":       len(created),
+		"ws_notified":  wsNotified,
+	})
 
 	return jsonRes(http.StatusCreated, map[string]any{
 		"queued":               len(created),
+		"ws_notified":          wsNotified,
 		"download_url_preview": previewURL,
 		"warning":              warning,
 		"updates":              created,
@@ -744,10 +769,19 @@ func QueueCommands(r *web.Request) *web.Response {
 		"type":   cmdType,
 		"params": maskSensitiveParamsJSON(cmdType, paramsJSON),
 	})
+	wsNotified := svc.WSHub.NotifyDevices(targetIDs, "poll_commands", map[string]any{
+		"command_type": cmdType,
+	})
+	svc.WSHub.BroadcastAdmin("command.queued", target, map[string]any{
+		"type":        cmdType,
+		"queued":      len(created),
+		"ws_notified": wsNotified,
+	})
 
 	return jsonRes(http.StatusCreated, map[string]any{
-		"queued":   len(created),
-		"commands": created,
+		"queued":      len(created),
+		"ws_notified": wsNotified,
+		"commands":    created,
 	})
 }
 

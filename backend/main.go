@@ -99,6 +99,7 @@ func main() {
 	}
 	fmt.Printf("Admin token:    %s\n", srv.Service.AdminToken)
 	fmt.Printf("Config sync:    cloud-authoritative managed mode (automatic drift detection & remediation)\n")
+	fmt.Printf("WebSocket:      /api/v1/devices/{id}/ws & /admin/ws (coder/websocket)\n")
 	if !strings.HasPrefix(strings.ToLower(displayBase), "https://") {
 		fmt.Println("")
 		fmt.Println("NOTE: FreeKiosk ManagedAppInstaller requires HTTPS for APK downloads.")

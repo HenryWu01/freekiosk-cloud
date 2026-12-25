@@ -102,6 +102,8 @@ type DeviceSummary struct {
 	CreatedAt                 string            `json:"created_at"`
 	LastSeenAt                *string        `json:"last_seen_at"`
 	Online                    bool           `json:"online"`
+	WSConnected               bool           `json:"ws_connected"`
+	Transport                 string         `json:"transport"`
 	UnenrolledAt              *string        `json:"unenrolled_at"`
 	ForceUnenroll             bool           `json:"force_unenroll"`
 	DeviceInfo                map[string]any `json:"device_info"`
@@ -127,6 +129,7 @@ type CloudService struct {
 	PublicBaseURL   string
 	IsNativeTLS     bool
 	FrontendDistDir string
+	WSHub           *WSHub
 	encKey          []byte
 }
 
@@ -191,6 +194,7 @@ func NewCloudService(opts Options) (*CloudService, error) {
 		PublicBaseURL:   strings.TrimRight(strings.TrimSpace(opts.PublicBaseURL), "/"),
 		IsNativeTLS:     opts.IsNativeTLS,
 		FrontendDistDir: opts.FrontendDistDir,
+		WSHub:           NewWSHub(),
 	}
 
 	adminToken, err := svc.loadOrCreateSetting("admin_token", strings.TrimSpace(opts.AdminToken), func() string {
@@ -223,9 +227,15 @@ func NewCloudService(opts Options) (*CloudService, error) {
 	return svc, nil
 }
 
-// Close shuts down the underlying GORM SQL connection cleanly.
+// Close shuts down active WebSockets and the underlying GORM SQL connection cleanly.
 func (s *CloudService) Close() error {
-	if s == nil || s.DB == nil {
+	if s == nil {
+		return nil
+	}
+	if s.WSHub != nil {
+		s.WSHub.Close()
+	}
+	if s.DB == nil {
 		return nil
 	}
 	sqlDB, err := s.DB.DB()
@@ -378,7 +388,8 @@ func (s *CloudService) ResolveTargetDeviceIDs(target string) []string {
 // SanitizeDeviceForAdmin builds the admin overview JSON representation for a device.
 func (s *CloudService) SanitizeDeviceForAdmin(dev *models.Device) DeviceSummary {
 	now := time.Now().UTC()
-	online := false
+	wsConnected := dev.UnenrolledAt == nil && s.WSHub.IsDeviceConnected(dev.DeviceID)
+	online := wsConnected
 	var lastSeenStr *string
 	if dev.LastSeenAt != nil {
 		str := FormatTime(*dev.LastSeenAt)
@@ -386,6 +397,10 @@ func (s *CloudService) SanitizeDeviceForAdmin(dev *models.Device) DeviceSummary 
 		if dev.UnenrolledAt == nil && now.Sub(*dev.LastSeenAt) < OnlineThreshold {
 			online = true
 		}
+	}
+	transport := "http"
+	if wsConnected {
+		transport = "websocket"
 	}
 	var unenrolledStr *string
 	if dev.UnenrolledAt != nil {
@@ -433,6 +448,8 @@ func (s *CloudService) SanitizeDeviceForAdmin(dev *models.Device) DeviceSummary 
 		CreatedAt:                 FormatTime(dev.CreatedAt),
 		LastSeenAt:                lastSeenStr,
 		Online:                    online,
+		WSConnected:               wsConnected,
+		Transport:                 transport,
 		UnenrolledAt:              unenrolledStr,
 		ForceUnenroll:             dev.ForceUnenroll,
 		DeviceInfo:                DecodeJSONMap(dev.DeviceInfoJSON),

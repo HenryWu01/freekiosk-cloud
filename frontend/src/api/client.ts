@@ -114,7 +114,7 @@ export class CloudApiClient {
   rollbackDeviceConfigRevision(
     deviceId: string,
     revisionId: number,
-  ): Promise<{ status: string; config_version: number; revision_id: number }> {
+  ): Promise<{ status: string; config_version: number; revision_id: number; ws_notified?: boolean }> {
     return this.requestJSON(
       `/admin/devices/${encodeURIComponent(deviceId)}/config/revisions/${revisionId}/rollback`,
       { method: 'POST' },
@@ -123,7 +123,7 @@ export class CloudApiClient {
 
   remediateDeviceDrift(
     deviceId: string,
-  ): Promise<{ status: string; config_version: number }> {
+  ): Promise<{ status: string; config_version: number; ws_notified?: boolean }> {
     return this.requestJSON(
       `/admin/devices/${encodeURIComponent(deviceId)}/remediate-drift`,
       { method: 'POST' },
@@ -155,7 +155,12 @@ export class CloudApiClient {
       config?: Record<string, unknown>;
       sensitive_config?: SensitiveConfig;
     },
-  ): Promise<{ status: string; config_version: number; converted_flat_keys?: number }> {
+  ): Promise<{
+    status: string;
+    config_version: number;
+    converted_flat_keys?: number;
+    ws_notified?: boolean;
+  }> {
     return this.requestJSON(
       `/admin/devices/${encodeURIComponent(deviceId)}/config`,
       {
@@ -237,8 +242,8 @@ export class CloudApiClient {
     type: string;
     params?: Record<string, unknown>;
     ttl_seconds?: number;
-  }): Promise<{ queued: number }> {
-    return this.requestJSON<{ queued: number }>('/admin/commands', {
+  }): Promise<{ queued: number; ws_notified?: number }> {
+    return this.requestJSON<{ queued: number; ws_notified?: number }>('/admin/commands', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -490,6 +495,21 @@ export class CloudApiClient {
     a.remove();
     URL.revokeObjectURL(url);
   }
+}
+
+export function buildAdminWsUrl(baseUrl: string): string {
+  const trimmed = baseUrl.trim().replace(/\/+$/, '');
+  if (trimmed) {
+    if (trimmed.startsWith('https://')) {
+      return `wss://${trimmed.slice('https://'.length)}/admin/ws`;
+    }
+    if (trimmed.startsWith('http://')) {
+      return `ws://${trimmed.slice('http://'.length)}/admin/ws`;
+    }
+    return `${trimmed}/admin/ws`;
+  }
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}/admin/ws`;
 }
 
 export function formatBytes(bytes: number): string {

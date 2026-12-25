@@ -112,6 +112,7 @@ func Enroll(r *web.Request) *web.Response {
 	}
 
 	svc.RecordAudit("device:"+deviceID, "device", "device.enrolled", deviceID, "新设备完成云端注册", infoMap)
+	svc.WSHub.BroadcastAdmin("device.enrolled", deviceID, nil)
 
 	return jsonRes(http.StatusOK, map[string]any{
 		"device_id":         deviceID,
@@ -399,6 +400,13 @@ func Heartbeat(r *web.Request) *web.Response {
 		return jsonErr(http.StatusInternalServerError, "Failed to save heartbeat")
 	}
 
+	svc.WSHub.BroadcastAdmin("device.heartbeat", dev.DeviceID, map[string]any{
+		"config_version": dev.ConfigVersion,
+		"config_drifted": dev.ConfigDrifted,
+		"drift_count":    dev.DriftCount,
+		"sync_action":    syncAction,
+	})
+
 	// Intentionally omit playlist_version so Digital Signage remains untouched.
 	return jsonRes(http.StatusOK, map[string]any{
 		"status":           "ok",
@@ -583,6 +591,11 @@ func CommandResult(r *web.Request) *web.Response {
 			"command_id":    commandID,
 			"error_message": body.ErrorMessage,
 		})
+		svc.WSHub.BroadcastAdmin("ota.result", dev.DeviceID, map[string]any{
+			"command_id":   commandID,
+			"package_name": updateRec.PackageName,
+			"status":       status,
+		})
 		return jsonRes(http.StatusOK, map[string]any{"status": "ok"})
 	}
 
@@ -599,6 +612,11 @@ func CommandResult(r *web.Request) *web.Response {
 		svc.RecordAudit("device:"+dev.DeviceID, "command", "command."+status, dev.DeviceID, fmt.Sprintf("指令 %s 执行结果：%s", cmdRec.Type, status), map[string]any{
 			"command_id":    commandID,
 			"error_message": body.ErrorMessage,
+		})
+		svc.WSHub.BroadcastAdmin("command.result", dev.DeviceID, map[string]any{
+			"command_id": commandID,
+			"type":       cmdRec.Type,
+			"status":     status,
 		})
 		return jsonRes(http.StatusOK, map[string]any{"status": "ok"})
 	}
@@ -660,6 +678,9 @@ func UploadScreenshot(r *web.Request) *web.Response {
 	dev.LastScreenshotAt = &now
 	dev.UpdatedAt = now
 	_ = svc.DB.Save(dev).Error
+	svc.WSHub.BroadcastAdmin("device.screenshot", dev.DeviceID, map[string]any{
+		"bytes": len(imageBytes),
+	})
 
 	return jsonRes(http.StatusOK, map[string]any{
 		"status": "ok",
@@ -679,6 +700,8 @@ func Unenroll(r *web.Request) *web.Response {
 		return jsonErr(http.StatusInternalServerError, "Failed to unenroll device")
 	}
 	svc.RecordAudit("device:"+dev.DeviceID, "device", "device.unenrolled", dev.DeviceID, fmt.Sprintf("设备 %s 主动解除云端绑定", services.DeviceDisplayName(dev)), nil)
+	svc.WSHub.DisconnectDevice(dev.DeviceID, "device unenrolled")
+	svc.WSHub.BroadcastAdmin("device.unenrolled", dev.DeviceID, nil)
 	return jsonRes(http.StatusOK, map[string]any{"status": "ok"})
 }
 

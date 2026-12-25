@@ -301,8 +301,25 @@ func UpdateProfile(r *web.Request) *web.Response {
 	if bumped {
 		// Reset drift remediation retry limits so devices immediately pick up the new profile version
 		_ = svc.DB.Model(&models.Device{}).Update("drift_remediation_attempts", 0).Error
+		// Wake every connected managed device referencing this profile
+		var allDevs []models.Device
+		svc.DB.Where("unenrolled_at IS NULL").Find(&allDevs)
+		for i := range allDevs {
+			res := svc.ResolveDeviceSync(&allDevs[i])
+			if res.EffectiveSyncMode == services.SyncModeManaged && res.Profile != nil && res.Profile.ID == prof.ID {
+				svc.WSHub.NotifyDevice(allDevs[i].DeviceID, "sync_now", map[string]any{
+					"reason":          "profile_update",
+					"profile_id":      prof.ID,
+					"profile_version": prof.Version,
+				})
+			}
+		}
 	}
 	svc.RecordAudit("admin", "profile", "profile.updated", "", fmt.Sprintf("更新配置模板 %s (v%d)", prof.Name, prof.Version), map[string]any{
+		"profile_id": prof.ID,
+		"version":    prof.Version,
+	})
+	svc.WSHub.BroadcastAdmin("profile.updated", "", map[string]any{
 		"profile_id": prof.ID,
 		"version":    prof.Version,
 	})
@@ -407,6 +424,13 @@ func UpdateDeviceSettings(r *web.Request) *web.Response {
 		"profile_id": dev.ProfileID,
 		"sync_mode":  dev.SyncMode,
 	})
+	if res := svc.ResolveDeviceSync(&dev); res.EffectiveSyncMode == services.SyncModeManaged && res.Profile != nil {
+		svc.WSHub.NotifyDevice(dev.DeviceID, "sync_now", map[string]any{
+			"reason":     "device_assignment",
+			"profile_id": res.Profile.ID,
+		})
+	}
+	svc.WSHub.BroadcastAdmin("device.updated", dev.DeviceID, nil)
 	return jsonRes(http.StatusOK, svc.SanitizeDeviceForAdmin(&dev))
 }
 
@@ -552,11 +576,21 @@ func RollbackDeviceConfigRevision(r *web.Request) *web.Response {
 		"revision_id":    rev.ID,
 		"config_version": nextVer,
 	})
+	wsNotified := svc.WSHub.NotifyDevice(dev.DeviceID, "sync_now", map[string]any{
+		"reason":         "rollback",
+		"config_version": nextVer,
+		"revision_id":    rev.ID,
+	})
+	svc.WSHub.BroadcastAdmin("config.rollback", dev.DeviceID, map[string]any{
+		"config_version": nextVer,
+		"ws_notified":    wsNotified,
+	})
 
 	return jsonRes(http.StatusOK, map[string]any{
 		"status":         "queued",
 		"config_version": nextVer,
 		"revision_id":    rev.ID,
+		"ws_notified":    wsNotified,
 	})
 }
 
@@ -611,10 +645,19 @@ func RemediateDeviceDrift(r *web.Request) *web.Response {
 		"profile_id":     prof.ID,
 		"config_version": nextVer,
 	})
+	wsNotified := svc.WSHub.NotifyDevice(dev.DeviceID, "sync_now", map[string]any{
+		"reason":         "drift_remediation",
+		"config_version": nextVer,
+	})
+	svc.WSHub.BroadcastAdmin("config.drift_remediated", dev.DeviceID, map[string]any{
+		"config_version": nextVer,
+		"ws_notified":    wsNotified,
+	})
 
 	return jsonRes(http.StatusOK, map[string]any{
 		"status":         "queued",
 		"config_version": nextVer,
+		"ws_notified":    wsNotified,
 	})
 }
 
@@ -696,6 +739,9 @@ func SaveDeviceAsProfile(r *web.Request) *web.Response {
 	svc.RecordAudit("admin", "profile", "profile.cloned_from_device", dev.DeviceID, fmt.Sprintf("从设备 %s 反向生成配置模板「%s」", services.DeviceDisplayName(&dev), prof.Name), map[string]any{
 		"profile_id":     prof.ID,
 		"bind_to_device": body.BindToDevice,
+	})
+	svc.WSHub.BroadcastAdmin("profile.created", dev.DeviceID, map[string]any{
+		"profile_id": prof.ID,
 	})
 
 	return jsonRes(http.StatusCreated, map[string]any{

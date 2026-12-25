@@ -24,6 +24,7 @@ func API(route *routing.Router, _ *config.Config) {
 
 	// 2. Per-device Bearer-authenticated endpoints
 	device := route.Prefix("/devices/{deviceId}").Middleware(appmw.RequireDevice{})
+	device.Get("/ws", controllers.DeviceWebSocket).Name("api.devices.ws")
 	device.Limits(jsonLimits).Post("/heartbeat", controllers.Heartbeat).Name("api.devices.heartbeat")
 	device.Get("/updates", controllers.Updates).Name("api.devices.updates")
 	device.Get("/commands", controllers.Commands).Name("api.devices.commands")

@@ -21,6 +21,7 @@ import {
   Tv,
   Unlink,
   Wifi,
+  Zap,
 } from 'lucide-react';
 import { formatRelativeTime } from '../api/client';
 import {
@@ -199,13 +200,31 @@ export function DevicesTable({
                       </div>
                     </th>
                     <td>
-                      {dev.unenrolled_at ? (
-                        <span className="status-badge status-badge--muted">已解绑</span>
-                      ) : dev.online ? (
-                        <span className="status-badge status-badge--online">在线</span>
-                      ) : (
-                        <span className="status-badge status-badge--offline">离线</span>
-                      )}
+                      <div className="badge-stack">
+                        {dev.unenrolled_at ? (
+                          <span className="status-badge status-badge--muted">已解绑</span>
+                        ) : dev.online ? (
+                          <span className="status-badge status-badge--online">在线</span>
+                        ) : (
+                          <span className="status-badge status-badge--offline">离线</span>
+                        )}
+                        {!dev.unenrolled_at && dev.ws_connected ? (
+                          <span
+                            className="transport-chip transport-chip--ws"
+                            title="已建立原生 OkHttp WebSocket 长连接，指令与配置毫秒级实时到达"
+                          >
+                            <Zap size={10} aria-hidden="true" />
+                            WS 实时
+                          </span>
+                        ) : !dev.unenrolled_at && dev.online ? (
+                          <span
+                            className="transport-chip"
+                            title="当前使用 30 秒 HTTP 心跳轮询模式"
+                          >
+                            HTTP
+                          </span>
+                        ) : null}
+                      </div>
                       <div className="cell-sub">
                         心跳：{formatRelativeTime(dev.last_seen_at)}
                       </div>

@@ -14,6 +14,7 @@ import (
 // and the compiled React SPA fallback.
 func Bare(route *routing.Router, _ *config.Config) {
 	route.Get("/health", controllers.Health).Name("health")
+	route.Get("/admin/ws", controllers.AdminWebSocket).Name("admin.ws")
 
 	jsonLimits := web.Limits{
 		Body:   services.MaxJSONBytes,

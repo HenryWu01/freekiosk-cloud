@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bell,
   CopyPlus,
@@ -16,6 +16,7 @@ import {
   ShieldCheck,
   Terminal,
   TriangleAlert,
+  Zap,
 } from 'lucide-react';
 import {
   ApiError,
@@ -39,6 +40,7 @@ import { SignInView } from './components/SignInView';
 import { TelemetryCharts } from './components/TelemetryCharts';
 import { ToastRegion } from './components/ToastRegion';
 import { TokensAdbPanel } from './components/TokensAdbPanel';
+import { useAdminWebSocket, type AdminWsEvent } from './hooks/useAdminWebSocket';
 import {
   getDeviceDisplayName,
   type AlertChannelConfig,
@@ -223,7 +225,51 @@ export function App() {
     [pushToast],
   );
 
-  // Poll faster (2s) while any device has pending config/commands; 5s when idle
+  const wsRefreshTimerRef = useRef<number | null>(null);
+  const sectionRef = useRef<NavSection>(section);
+  sectionRef.current = section;
+
+  const loadAlertsRef = useRef<() => Promise<void>>(async () => {});
+
+  const handleWsEvent = useCallback(
+    (evt: AdminWsEvent) => {
+      if (!client) return;
+      if (wsRefreshTimerRef.current !== null) return;
+      wsRefreshTimerRef.current = window.setTimeout(() => {
+        wsRefreshTimerRef.current = null;
+        void loadOverview(client, { silent: true });
+        if (sectionRef.current === 'alerts' && evt.event === 'alert.triggered') {
+          void loadAlertsRef.current();
+        }
+      }, 160);
+    },
+    [client, loadOverview],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (wsRefreshTimerRef.current !== null) {
+        window.clearTimeout(wsRefreshTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleWsAuthFailed = useCallback(() => {
+    sessionStorage.removeItem(STORAGE_TOKEN_KEY);
+    setAdminToken('');
+    setOverview(null);
+    setAuthError('管理员令牌无效或已变更，请重新输入。');
+  }, []);
+
+  const adminWsState = useAdminWebSocket({
+    apiBaseUrl,
+    adminToken,
+    enabled: Boolean(client && overview),
+    onEvent: handleWsEvent,
+    onAuthFailed: handleWsAuthFailed,
+  });
+
+  // Fallback HTTP polling: 30s safety sync when /admin/ws is live, 2s/5s when reconnecting
   const hasAnyPending = Boolean(
     overview?.devices?.some((d) => !d.unenrolled_at && (d.has_pending_config || d.pending_commands > 0)),
   );
@@ -236,16 +282,17 @@ export function App() {
         if (active) setAuthLoading(false);
       });
     }
+    const pollMs = adminWsState === 'connected' ? 30_000 : hasAnyPending ? 2000 : 5000;
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
         void loadOverview(client, { silent: true });
       }
-    }, hasAnyPending ? 2000 : 5000);
+    }, pollMs);
     return () => {
       active = false;
       window.clearInterval(timer);
     };
-  }, [client, loadOverview, hasAnyPending]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [client, loadOverview, hasAnyPending, adminWsState]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Load Alerts when visiting the alerts tab
   const loadAlerts = useCallback(async () => {
@@ -260,6 +307,7 @@ export function App() {
       setAlertsLoading(false);
     }
   }, [client, pushToast]);
+  loadAlertsRef.current = loadAlerts;
 
   useEffect(() => {
     if (section === 'alerts' && client) {
@@ -665,7 +713,9 @@ export function App() {
       const res = await client.remediateDeviceDrift(device.device_id);
       setConfigModalDevice(null);
       pushToast(
-        `已为 ${getDeviceDisplayName(device)} 排队强制纠偏（v${res.config_version}），下次心跳将恢复模板配置`,
+        res.ws_notified
+          ? `已通过 WebSocket 实时唤醒 ${getDeviceDisplayName(device)} 执行强制纠偏（v${res.config_version}）`
+          : `已为 ${getDeviceDisplayName(device)} 排队强制纠偏（v${res.config_version}），下次心跳将恢复模板配置`,
         'success',
       );
       await loadOverview(client, { silent: true });
@@ -720,7 +770,9 @@ export function App() {
         const res = await client.rollbackDeviceConfigRevision(device.device_id, rev.id);
         setConfirmState(null);
         pushToast(
-          `已排队回滚至快照 #${rev.id}（目标配置 v${res.config_version}），等待设备下次心跳生效`,
+          res.ws_notified
+            ? `已通过 WebSocket 实时唤醒设备回滚至快照 #${rev.id}（v${res.config_version}）`
+            : `已排队回滚至快照 #${rev.id}（目标配置 v${res.config_version}），等待设备下次心跳生效`,
           'success',
         );
         await loadOverview(client, { silent: true });
@@ -763,7 +815,9 @@ export function App() {
       });
       setConfigModalDevice(null);
       pushToast(
-        `已加密排队单次敏感配置下发（v${res.config_version}），普通设置保持不变，应用后自动恢复 sync_action="none"`,
+        res.ws_notified
+          ? `已加密并实时唤醒设备下发敏感凭据（v${res.config_version}）`
+          : `已加密排队单次敏感配置下发（v${res.config_version}），等待设备下次心跳拉取`,
         'success',
       );
       await loadOverview(client, { silent: true });
@@ -800,7 +854,9 @@ export function App() {
           ? `（已自动将 ${res.converted_flat_keys} 项扁平/备份键转换为云端嵌套格式）`
           : '';
       pushToast(
-        `已排队单次配置下发 v${res.config_version}${convHint}，平板将在下次 30s 心跳拉取生效`,
+        res.ws_notified
+          ? `已通过 WebSocket 实时唤醒设备拉取配置 v${res.config_version}${convHint}`
+          : `已排队单次配置下发 v${res.config_version}${convHint}，平板将在下次心跳拉取生效`,
         'success',
       );
       await loadOverview(client, { silent: true });
@@ -919,6 +975,8 @@ export function App() {
       const res = await client.queueUpdate(payload);
       if (res.warning) {
         pushToast(`已入队 ${res.queued} 台设备（注意：当前地址为 HTTP，客户端需 HTTPS 才能安装）`, 'warning');
+      } else if (res.ws_notified && res.ws_notified > 0) {
+        pushToast(`已向 ${res.queued} 台设备推送静默更新（${res.ws_notified} 台已通过 WebSocket 实时唤醒）`, 'success');
       } else {
         pushToast(`已向 ${res.queued} 台设备推送静默更新任务`, 'success');
       }
@@ -971,7 +1029,12 @@ export function App() {
     setBusyAction('send-cmd');
     try {
       const res = await client.queueCommand(payload);
-      pushToast(`已向 ${res.queued} 台设备下发 ${payload.type} 指令`, 'success');
+      pushToast(
+        res.ws_notified && res.ws_notified > 0
+          ? `已向 ${res.queued} 台设备下发 ${payload.type}（${res.ws_notified} 台已通过 WebSocket 实时唤醒）`
+          : `已向 ${res.queued} 台设备下发 ${payload.type} 指令`,
+        'success',
+      );
       await loadOverview(client, { silent: true });
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '指令下发失败', 'error');
@@ -999,6 +1062,7 @@ export function App() {
   const profiles = overview?.profiles ?? [];
   const activeDevices = devices.filter((d) => !d.unenrolled_at);
   const onlineCount = activeDevices.filter((d) => d.online).length;
+  const wsDeviceCount = activeDevices.filter((d) => d.ws_connected).length;
   const managedCount = activeDevices.filter((d) => d.effective_sync_mode === 'managed').length;
   const driftedCount = activeDevices.filter((d) => d.config_drifted).length;
   const pendingTotal = activeDevices.reduce((sum, d) => sum + d.pending_commands, 0);
@@ -1066,6 +1130,22 @@ export function App() {
           </div>
 
           <div className="topbar__actions">
+            {adminWsState === 'connected' ? (
+              <span
+                className="status-badge status-badge--online"
+                title={`已连接 /admin/ws 实时推送；当前 ${wsDeviceCount} 台设备处于 WebSocket 实时通道`}
+              >
+                <span className="ws-dot" aria-hidden="true" />
+                WS 实时推送
+              </span>
+            ) : adminWsState === 'reconnecting' || adminWsState === 'connecting' ? (
+              <span className="status-badge status-badge--warn">
+                <Zap size={13} aria-hidden="true" />
+                WS 重连中…
+              </span>
+            ) : (
+              <span className="status-badge status-badge--muted">HTTP 轮询</span>
+            )}
             {httpsReady ? (
               <span className="status-badge status-badge--online">
                 <ShieldCheck size={14} aria-hidden="true" />
@@ -1097,7 +1177,7 @@ export function App() {
           <div className="ledger-cell">
             <span className="ledger-cell__label">在线设备</span>
             <strong className="ledger-cell__value tabular">
-              {onlineCount} <span className="ledger-cell__sub">/ {activeDevices.length} 台</span>
+              {onlineCount} <span className="ledger-cell__sub">/ {activeDevices.length} 台{wsDeviceCount > 0 ? ` · ${wsDeviceCount} 台 WS` : ''}</span>
             </strong>
           </div>
           <div className="ledger-cell">
@@ -1135,7 +1215,11 @@ export function App() {
                 <div className="panel-card__head">
                   <div>
                     <h2 id="devices-heading">已注册平板设备 ({devices.length})</h2>
-                    <p>每 5 秒自动同步设备心跳、电量、网络与配置版本状态。</p>
+                    <p>
+                      {adminWsState === 'connected'
+                        ? '已通过 /admin/ws 实时同步设备上线、心跳、配置漂移与指令回执。'
+                        : '每 5 秒自动同步设备心跳、电量、网络与配置版本状态。'}
+                    </p>
                   </div>
                   <div className="panel-card__actions">
                     <button
