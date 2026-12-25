@@ -1,9 +1,16 @@
-import { useState, type FormEvent } from 'react';
-import { Eye, EyeOff, Send } from 'lucide-react';
-import type { DeviceSummary } from '../types/cloud';
+import { useEffect, useState, type FormEvent } from 'react';
+import { Eye, EyeOff, Send, TriangleAlert } from 'lucide-react';
+import {
+  getDeviceDisplayName,
+  isDeviceOwnerCapable,
+  type DeviceSummary,
+  type GroupSummary,
+} from '../types/cloud';
 
 interface CommandsPanelProps {
   devices: DeviceSummary[];
+  groups: GroupSummary[];
+  preselectedTarget: string;
   submitting: boolean;
   onSendCommand: (payload: {
     device_id: string;
@@ -46,11 +53,13 @@ const COMMAND_OPTIONS: Array<{
 
 export function CommandsPanel({
   devices,
+  groups,
+  preselectedTarget,
   submitting,
   onSendCommand,
 }: CommandsPanelProps) {
   const activeDevices = devices.filter((d) => !d.unenrolled_at);
-  const [targetDevice, setTargetDevice] = useState('all');
+  const [targetDevice, setTargetDevice] = useState(preselectedTarget || 'all');
   const [cmdType, setCmdType] = useState('screenshot');
   const [message, setMessage] = useState('');
   const [pkgName, setPkgName] = useState('');
@@ -59,6 +68,25 @@ export function CommandsPanel({
   const [wifiPassword, setWifiPassword] = useState('');
   const [showWifiPwd, setShowWifiPwd] = useState(false);
   const [jsCode, setJsCode] = useState('');
+
+  useEffect(() => {
+    if (preselectedTarget) setTargetDevice(preselectedTarget);
+  }, [preselectedTarget]);
+
+  const matchedTargets =
+    targetDevice === 'all'
+      ? activeDevices
+      : targetDevice.startsWith('group:')
+        ? activeDevices.filter((d) => d.group_id === targetDevice.slice(6))
+        : activeDevices.filter((d) => d.device_id === targetDevice);
+
+  const nonDoTargets = matchedTargets.filter((d) => !isDeviceOwnerCapable(d));
+  const rebootBlockedSingle =
+    cmdType === 'reboot' &&
+    !targetDevice.startsWith('group:') &&
+    targetDevice !== 'all' &&
+    matchedTargets.length === 1 &&
+    nonDoTargets.length === 1;
 
   const selectedMeta = COMMAND_OPTIONS.find((c) => c.type === cmdType);
 
@@ -100,12 +128,28 @@ export function CommandsPanel({
         </div>
       </div>
 
+      {rebootBlockedSingle ? (
+        <div className="inline-alert inline-alert--error" role="alert">
+          <TriangleAlert size={16} aria-hidden="true" />
+          <div>
+            <strong>所选设备未授予 Device Owner 权限</strong>：远程重启 (<code>reboot</code>) 仅支持 Device Owner 设备，已禁用提交。
+          </div>
+        </div>
+      ) : cmdType === 'reboot' && nonDoTargets.length > 0 && matchedTargets.length > 0 ? (
+        <div className="inline-alert inline-alert--warn" role="status">
+          <TriangleAlert size={16} aria-hidden="true" />
+          <div>
+            当前目标中有 {nonDoTargets.length} 台设备不是 Device Owner，执行 <code>reboot</code> 将返回权限不足。
+          </div>
+        </div>
+      ) : null}
+
       <form onSubmit={handleSubmit} className="stack-form">
         <div className="form-grid">
           <div className="field">
-            <label htmlFor="cmd-target">目标设备</label>
+            <label htmlFor="cmd-target">目标设备或分组</label>
             <span id="cmd-target-hint" className="field__hint">
-              共 {activeDevices.length} 台活跃设备可接收指令
+              支持全集群、按设备分组或单台设备下发（共 {matchedTargets.length} 台命中）
             </span>
             <select
               id="cmd-target"
@@ -115,18 +159,25 @@ export function CommandsPanel({
               aria-invalid="false"
             >
               <option value="all">全部活跃设备 ({activeDevices.length} 台)</option>
-              {activeDevices.map((d) => {
-                const sys = d.telemetry?.system;
-                const name =
-                  [sys?.manufacturer || d.device_info?.manufacturer, sys?.model || d.device_info?.model]
-                    .filter(Boolean)
-                    .join(' ') || d.device_id.slice(0, 8);
-                return (
-                  <option key={d.device_id} value={d.device_id}>
-                    {name} ({d.online ? '在线' : '离线'})
-                  </option>
-                );
-              })}
+              {groups.length > 0 ? (
+                <optgroup label="按设备分组下发">
+                  {groups.map((g) => (
+                    <option key={g.id} value={`group:${g.id}`}>
+                      分组：{g.name} ({g.device_count} 台)
+                    </option>
+                  ))}
+                </optgroup>
+              ) : null}
+              {activeDevices.length > 0 ? (
+                <optgroup label="单台设备">
+                  {activeDevices.map((d) => (
+                    <option key={d.device_id} value={d.device_id}>
+                      {getDeviceDisplayName(d)} ({d.online ? '在线' : '离线'}
+                      {isDeviceOwnerCapable(d) ? ' · DO' : ''})
+                    </option>
+                  ))}
+                </optgroup>
+              ) : null}
             </select>
           </div>
 
@@ -311,7 +362,7 @@ export function CommandsPanel({
           <button
             type="submit"
             className="btn btn--primary"
-            disabled={submitting || activeDevices.length === 0}
+            disabled={submitting || matchedTargets.length === 0 || rebootBlockedSingle}
           >
             <Send size={15} aria-hidden="true" />
             {submitting ? '正在下发...' : '发送远程指令'}

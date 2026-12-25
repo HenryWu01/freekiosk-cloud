@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Bell,
   Eye,
   EyeOff,
+  FolderKanban,
   History,
   KeyRound,
   LayoutGrid,
@@ -21,24 +23,42 @@ import {
   formatUptime,
   formatUtcOffset,
 } from './api/client';
+import { AlertsPanel } from './components/AlertsPanel';
 import { ApkLibraryPanel } from './components/ApkLibraryPanel';
+import { AuditLogsPanel } from './components/AuditLogsPanel';
 import { CommandsPanel } from './components/CommandsPanel';
 import { DevicesTable } from './components/DevicesTable';
+import { GroupsProfilesPanel } from './components/GroupsProfilesPanel';
 import { HistoryTable } from './components/HistoryTable';
 import { ModalDialog } from './components/ModalDialog';
 import { OtaPushPanel } from './components/OtaPushPanel';
+import { ProvisioningQrCard } from './components/ProvisioningQrCard';
 import { SignInView } from './components/SignInView';
+import { TelemetryCharts } from './components/TelemetryCharts';
 import { ToastRegion } from './components/ToastRegion';
 import { TokensAdbPanel } from './components/TokensAdbPanel';
-import type {
-  DeviceConfigResponse,
-  DeviceSummary,
-  EnrollmentToken,
-  NavSection,
-  OverviewResponse,
-  SensitiveConfig,
-  ToastMessage,
-  ToastTone,
+import {
+  getDeviceDisplayName,
+  type AlertChannelConfig,
+  type AlertChannelSummary,
+  type AlertChannelType,
+  type AlertRules,
+  type AlertsOverviewResponse,
+  type AuditLogItem,
+  type DeviceConfigResponse,
+  type DeviceSummary,
+  type EnrollmentToken,
+  type GroupSummary,
+  type GroupSyncMode,
+  type NavSection,
+  type OverviewResponse,
+  type ProfileSummary,
+  type ProvisioningQRResponse,
+  type SensitiveConfig,
+  type SyncMode,
+  type TelemetrySample,
+  type ToastMessage,
+  type ToastTone,
 } from './types/cloud';
 import { attachFormAriaSync } from './utils/formAriaSync';
 
@@ -51,12 +71,23 @@ const NAV_ITEMS: Array<{
   icon: typeof LayoutGrid;
 }> = [
   { id: 'overview', label: '概览与设备', icon: LayoutGrid },
+  { id: 'groups', label: '分组与配置模板', icon: FolderKanban },
   { id: 'ota', label: '静默 OTA 推送', icon: Rocket },
   { id: 'apks', label: 'APK 安装包库', icon: Package },
-  { id: 'tokens', label: '注册令牌与 ADB', icon: KeyRound },
+  { id: 'tokens', label: '令牌与零接触 QR', icon: KeyRound },
   { id: 'commands', label: '远程指令', icon: Terminal },
-  { id: 'history', label: '执行记录', icon: History },
+  { id: 'alerts', label: '告警与通知', icon: Bell },
+  { id: 'history', label: '执行与审计日志', icon: History },
 ];
+
+const DEFAULT_ALERT_RULES: AlertRules = {
+  enabled: true,
+  offline_threshold_seconds: 120,
+  battery_low_percent: 15,
+  storage_low_mb: 512,
+  notify_on_online_recovery: true,
+  cooldown_minutes: 15,
+};
 
 export function App() {
   const [adminToken, setAdminToken] = useState<string>(
@@ -72,12 +103,29 @@ export function App() {
 
   const [section, setSection] = useState<NavSection>('overview');
   const [preselectedApk, setPreselectedApk] = useState<string>('');
+  const [preselectedOtaTarget, setPreselectedOtaTarget] = useState<string>('');
+  const [preselectedCmdTarget, setPreselectedCmdTarget] = useState<string>('');
+  const [historyTab, setHistoryTab] = useState<'tasks' | 'audit'>('tasks');
   const [busyAction, setBusyAction] = useState<string | null>(null);
+
+  const [alertsData, setAlertsData] = useState<AlertsOverviewResponse | null>(null);
+  const [alertsLoading, setAlertsLoading] = useState<boolean>(false);
+  const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
+  const [auditLoading, setAuditLoading] = useState<boolean>(false);
 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   // Modal states
+  const [editDeviceModal, setEditDeviceModal] = useState<DeviceSummary | null>(null);
+  const [editDevName, setEditDevName] = useState<string>('');
+  const [editDevGroupId, setEditDevGroupId] = useState<string>('');
+  const [editDevProfileId, setEditDevProfileId] = useState<string>('');
+  const [editDevSyncMode, setEditDevSyncMode] = useState<SyncMode>('inherit');
+
   const [telemetryModalDevice, setTelemetryModalDevice] = useState<DeviceSummary | null>(null);
+  const [telemetrySamples, setTelemetrySamples] = useState<TelemetrySample[]>([]);
+  const [telemetryHours, setTelemetryHours] = useState<number>(24);
+  const [telemetryLoading, setTelemetryLoading] = useState<boolean>(false);
   const [configModalDevice, setConfigModalDevice] = useState<DeviceSummary | null>(null);
   const [configData, setConfigData] = useState<DeviceConfigResponse | null>(null);
   const [configLoading, setConfigLoading] = useState<boolean>(false);
@@ -167,6 +215,337 @@ export function App() {
       window.clearInterval(timer);
     };
   }, [client, loadOverview]);
+
+  // Load Alerts when visiting the alerts tab
+  const loadAlerts = useCallback(async () => {
+    if (!client) return;
+    setAlertsLoading(true);
+    try {
+      const data = await client.getAlerts();
+      setAlertsData(data);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : '加载告警配置失败', 'error');
+    } finally {
+      setAlertsLoading(false);
+    }
+  }, [client, pushToast]);
+
+  useEffect(() => {
+    if (section === 'alerts' && client) {
+      void loadAlerts();
+    }
+  }, [section, client, loadAlerts]);
+
+  // Fetch telemetry history when opening the Telemetry Modal or changing time window
+  const loadTelemetryHistory = useCallback(
+    async (deviceId: string, hours: number) => {
+      if (!client) return;
+      setTelemetryLoading(true);
+      try {
+        const res = await client.getDeviceTelemetry(deviceId, hours);
+        setTelemetrySamples(res.samples || []);
+      } catch {
+        setTelemetrySamples([]);
+      } finally {
+        setTelemetryLoading(false);
+      }
+    },
+    [client],
+  );
+
+  const handleOpenTelemetry = (device: DeviceSummary) => {
+    setTelemetryModalDevice(device);
+    setTelemetryHours(24);
+    setTelemetrySamples([]);
+    void loadTelemetryHistory(device.device_id, 24);
+  };
+
+  const handleOpenEditDevice = (device: DeviceSummary) => {
+    setEditDeviceModal(device);
+    setEditDevName(device.name || '');
+    setEditDevGroupId(device.group_id || '');
+    setEditDevProfileId(device.profile_id || '');
+    setEditDevSyncMode(device.sync_mode || 'inherit');
+  };
+
+  const handleSaveEditDevice = async () => {
+    if (!client || !editDeviceModal) return;
+    setBusyAction('edit-device');
+    try {
+      await client.updateDevice(editDeviceModal.device_id, {
+        name: editDevName.trim(),
+        group_id: editDevGroupId,
+        profile_id: editDevProfileId,
+        sync_mode: editDevSyncMode,
+      });
+      setEditDeviceModal(null);
+      pushToast('已更新设备分组与同步策略', 'success');
+      await loadOverview(client, { silent: true });
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : '更新设备失败', 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  // Groups & Profiles handlers
+  const handleCreateGroup = async (payload: {
+    name: string;
+    description?: string;
+    profile_id?: string | null;
+    sync_mode: GroupSyncMode;
+  }) => {
+    if (!client) return;
+    setBusyAction('fleet');
+    try {
+      await client.createGroup(payload);
+      pushToast(`已创建设备分组「${payload.name}」`, 'success');
+      await loadOverview(client, { silent: true });
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : '创建分组失败', 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleUpdateGroup = async (
+    groupId: string,
+    payload: {
+      name?: string;
+      description?: string;
+      profile_id?: string;
+      sync_mode?: GroupSyncMode;
+    },
+  ) => {
+    if (!client) return;
+    setBusyAction('fleet');
+    try {
+      await client.updateGroup(groupId, payload);
+      pushToast('已保存分组配置', 'success');
+      await loadOverview(client, { silent: true });
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : '更新分组失败', 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDeleteGroup = (group: GroupSummary) => {
+    if (!client) return;
+    setConfirmState({
+      title: '删除设备分组',
+      message: `确定删除分组「${group.name}」吗？组内设备不会被删除，仅会移回未分组状态。`,
+      confirmLabel: '删除分组',
+      danger: true,
+      onConfirm: async () => {
+        await client.deleteGroup(group.id);
+        setConfirmState(null);
+        pushToast(`已删除分组「${group.name}」`, 'success');
+        await loadOverview(client, { silent: true });
+      },
+    });
+  };
+
+  const handleCreateProfile = async (payload: {
+    name: string;
+    description?: string;
+    config: Record<string, unknown>;
+    sensitive_config?: SensitiveConfig;
+  }) => {
+    if (!client) return;
+    setBusyAction('fleet');
+    try {
+      await client.createProfile(payload);
+      pushToast(`已创建配置模板「${payload.name}」`, 'success');
+      await loadOverview(client, { silent: true });
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : '创建模板失败', 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleUpdateProfile = async (
+    profileId: string,
+    payload: {
+      name?: string;
+      description?: string;
+      config?: Record<string, unknown>;
+      sensitive_config?: SensitiveConfig;
+    },
+  ) => {
+    if (!client) return;
+    setBusyAction('fleet');
+    try {
+      const updated = await client.updateProfile(profileId, payload);
+      pushToast(`已更新配置模板至 v${updated.version}，托管设备将在下次心跳自动同步`, 'success');
+      await loadOverview(client, { silent: true });
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : '更新模板失败', 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDeleteProfile = (profile: ProfileSummary) => {
+    if (!client) return;
+    setConfirmState({
+      title: '删除配置模板',
+      message: `确定删除模板「${profile.name}」吗？已绑定此模板的分组与设备会自动解绑。`,
+      confirmLabel: '删除模板',
+      danger: true,
+      onConfirm: async () => {
+        await client.deleteProfile(profile.id);
+        setConfirmState(null);
+        pushToast(`已删除模板「${profile.name}」`, 'success');
+        await loadOverview(client, { silent: true });
+      },
+    });
+  };
+
+  const handleGenerateQr = async (
+    payload: Parameters<CloudApiClient['generateProvisioningQR']>[0],
+  ): Promise<ProvisioningQRResponse | null> => {
+    if (!client) return null;
+    setBusyAction('qr');
+    try {
+      const res = await client.generateProvisioningQR(payload);
+      pushToast('已生成零接触 Device Owner Provisioning QR 码', 'success');
+      await loadOverview(client, { silent: true });
+      return res;
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : '生成二维码失败', 'error');
+      return null;
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  // Alerts handlers
+  const handleSaveAlertRules = async (rules: AlertRules) => {
+    if (!client) return;
+    setBusyAction('alerts');
+    try {
+      await client.updateAlertRules(rules);
+      pushToast('已保存告警巡检规则', 'success');
+      await loadAlerts();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : '保存告警规则失败', 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleCreateAlertChannel = async (payload: {
+    name: string;
+    type: AlertChannelType;
+    enabled: boolean;
+    config: AlertChannelConfig;
+  }) => {
+    if (!client) return;
+    setBusyAction('alerts');
+    try {
+      await client.createAlertChannel(payload);
+      pushToast(`已添加通知通道「${payload.name}」`, 'success');
+      await loadAlerts();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : '添加通道失败', 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleToggleAlertChannel = async (ch: AlertChannelSummary) => {
+    if (!client) return;
+    try {
+      await client.updateAlertChannel(ch.id, { enabled: !ch.enabled });
+      pushToast(`${ch.name} 已${ch.enabled ? '暂停' : '启用'}`, 'success');
+      await loadAlerts();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : '切换通道状态失败', 'error');
+    }
+  };
+
+  const handleTestAlertChannel = async (ch: AlertChannelSummary) => {
+    if (!client) return;
+    setBusyAction('alerts');
+    try {
+      await client.testAlertChannel(ch.id);
+      pushToast(`测试告警已发送至「${ch.name}」`, 'success');
+      await loadAlerts();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : '测试告警发送失败', 'error');
+      await loadAlerts();
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDeleteAlertChannel = (ch: AlertChannelSummary) => {
+    if (!client) return;
+    setConfirmState({
+      title: '删除通知通道',
+      message: `确定删除告警通道「${ch.name}」吗？`,
+      confirmLabel: '删除通道',
+      danger: true,
+      onConfirm: async () => {
+        await client.deleteAlertChannel(ch.id);
+        setConfirmState(null);
+        pushToast(`已删除通道「${ch.name}」`, 'success');
+        await loadAlerts();
+      },
+    });
+  };
+
+  const handleEvaluateAlertsNow = async () => {
+    if (!client) return;
+    setBusyAction('alerts');
+    try {
+      const res = await client.evaluateAlertsNow();
+      pushToast(
+        res.triggered > 0
+          ? `巡检完成，本次新触发 ${res.triggered} 条告警`
+          : '巡检完成，未发现新增异常',
+        res.triggered > 0 ? 'warning' : 'success',
+      );
+      await loadAlerts();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : '执行巡检失败', 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  // Audit logs handlers
+  const handleQueryAuditLogs = useCallback(
+    async (params: { q?: string; category?: string; device_id?: string }) => {
+      if (!client) return;
+      setAuditLoading(true);
+      try {
+        const res = await client.getAuditLogs({ ...params, limit: 300 });
+        setAuditLogs(res.logs || []);
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : '检索审计日志失败', 'error');
+      } finally {
+        setAuditLoading(false);
+      }
+    },
+    [client, pushToast],
+  );
+
+  const handleExportAuditCsv = async (params: {
+    q?: string;
+    category?: string;
+    device_id?: string;
+  }) => {
+    if (!client) return;
+    try {
+      await client.downloadAuditLogsCSV(params);
+      pushToast('已导出审计日志 CSV 文件', 'success');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : '导出 CSV 失败', 'error');
+    }
+  };
 
   // Revoke object URL when screenshot modal closes
   useEffect(() => {
@@ -499,8 +878,11 @@ export function App() {
   }
 
   const devices = overview?.devices ?? [];
+  const groups = overview?.groups ?? [];
+  const profiles = overview?.profiles ?? [];
   const activeDevices = devices.filter((d) => !d.unenrolled_at);
   const onlineCount = activeDevices.filter((d) => d.online).length;
+  const managedCount = activeDevices.filter((d) => d.effective_sync_mode === 'managed').length;
   const pendingTotal = activeDevices.reduce((sum, d) => sum + d.pending_commands, 0);
   const apks = overview?.apks ?? [];
   const tokens = overview?.tokens ?? [];
@@ -613,10 +995,15 @@ export function App() {
             </strong>
           </div>
           <div className="ledger-cell ledger-cell--accent">
-            <span className="ledger-cell__label">ADB / 本地配置策略</span>
+            <span className="ledger-cell__label">配置同步策略</span>
             <strong className="ledger-cell__value">
-              <code>sync_action: &quot;none&quot;</code>
-              <span className="ledger-cell__sub"> 默认不覆盖本机设置</span>
+              <code>{groups.length} 分组 · {profiles.length} 模板</code>
+              <span className="ledger-cell__sub">
+                {' '}
+                {managedCount > 0
+                  ? `${managedCount} 台云端托管 / ${activeDevices.length - managedCount} 台保留 ADB`
+                  : '默认 sync_action: none 保留 ADB'}
+              </span>
             </strong>
           </div>
         </section>
@@ -649,7 +1036,9 @@ export function App() {
                 </div>
                 <DevicesTable
                   devices={devices}
-                  onInspectTelemetry={(dev) => setTelemetryModalDevice(dev)}
+                  groups={groups}
+                  onEditDevice={handleOpenEditDevice}
+                  onInspectTelemetry={handleOpenTelemetry}
                   onInspectConfig={handleInspectConfig}
                   onViewScreenshot={handleViewScreenshot}
                   onRequestScreenshot={handleRequestScreenshot}
@@ -670,7 +1059,7 @@ export function App() {
                     className="btn btn--ghost btn--sm"
                     onClick={() => setSection('history')}
                   >
-                    查看全部记录
+                    查看全部与审计日志
                   </button>
                 </div>
                 <HistoryTable items={history} devices={devices} compact />
@@ -678,13 +1067,37 @@ export function App() {
             </div>
           ) : null}
 
+          {section === 'groups' ? (
+            <GroupsProfilesPanel
+              groups={groups}
+              profiles={profiles}
+              busy={busyAction === 'fleet'}
+              onCreateGroup={handleCreateGroup}
+              onUpdateGroup={handleUpdateGroup}
+              onDeleteGroup={handleDeleteGroup}
+              onCreateProfile={handleCreateProfile}
+              onUpdateProfile={handleUpdateProfile}
+              onDeleteProfile={handleDeleteProfile}
+              onTargetGroupOta={(gid) => {
+                setPreselectedOtaTarget(`group:${gid}`);
+                setSection('ota');
+              }}
+              onTargetGroupCommand={(gid) => {
+                setPreselectedCmdTarget(`group:${gid}`);
+                setSection('commands');
+              }}
+            />
+          ) : null}
+
           {section === 'ota' ? (
             <OtaPushPanel
               devices={devices}
+              groups={groups}
               apks={apks}
               publicBaseUrl={publicBaseUrl}
               httpsReady={httpsReady}
               preselectedApk={preselectedApk}
+              preselectedTarget={preselectedOtaTarget}
               submitting={busyAction === 'queue-ota'}
               onSubmit={handleQueueUpdate}
               onGoToApks={() => setSection('apks')}
@@ -706,21 +1119,49 @@ export function App() {
           ) : null}
 
           {section === 'tokens' ? (
-            <TokensAdbPanel
-              tokens={tokens}
-              publicBaseUrl={publicBaseUrl}
-              creating={busyAction === 'create-token'}
-              onCreateToken={handleCreateToken}
-              onDeleteToken={handleDeleteToken}
-              onCopy={handleCopy}
-            />
+            <div className="section-stack">
+              <ProvisioningQrCard
+                apks={apks}
+                tokens={tokens}
+                busy={busyAction === 'qr'}
+                onGenerate={handleGenerateQr}
+                onCopy={handleCopy}
+                onGoToApks={() => setSection('apks')}
+              />
+              <TokensAdbPanel
+                tokens={tokens}
+                publicBaseUrl={publicBaseUrl}
+                creating={busyAction === 'create-token'}
+                onCreateToken={handleCreateToken}
+                onDeleteToken={handleDeleteToken}
+                onCopy={handleCopy}
+              />
+            </div>
           ) : null}
 
           {section === 'commands' ? (
             <CommandsPanel
               devices={devices}
+              groups={groups}
+              preselectedTarget={preselectedCmdTarget}
               submitting={busyAction === 'send-cmd'}
               onSendCommand={handleSendCommand}
+            />
+          ) : null}
+
+          {section === 'alerts' ? (
+            <AlertsPanel
+              rules={alertsData?.rules ?? DEFAULT_ALERT_RULES}
+              channels={alertsData?.channels ?? []}
+              events={alertsData?.events ?? []}
+              loading={alertsLoading}
+              busy={busyAction === 'alerts'}
+              onSaveRules={handleSaveAlertRules}
+              onCreateChannel={handleCreateAlertChannel}
+              onToggleChannel={handleToggleAlertChannel}
+              onTestChannel={handleTestAlertChannel}
+              onDeleteChannel={handleDeleteAlertChannel}
+              onEvaluateNow={handleEvaluateAlertsNow}
             />
           ) : null}
 
@@ -728,15 +1169,142 @@ export function App() {
             <section className="panel-card" aria-labelledby="all-history-heading">
               <div className="panel-card__head">
                 <div>
-                  <h2 id="all-history-heading">全部执行记录</h2>
-                  <p>包含静默 APK 安装与所有远程运维指令的回执详情。</p>
+                  <h2 id="all-history-heading">执行记录与全量审计日志</h2>
+                  <p>切换查看 OTA / 远程指令回执，或按关键词与分类检索完整活动日志并导出 CSV。</p>
+                </div>
+                <div className="segmented-control" role="tablist" aria-label="日志视图">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={historyTab === 'tasks'}
+                    className={historyTab === 'tasks' ? 'segmented-control__item is-active' : 'segmented-control__item'}
+                    onClick={() => setHistoryTab('tasks')}
+                  >
+                    OTA 与指令回执
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={historyTab === 'audit'}
+                    className={historyTab === 'audit' ? 'segmented-control__item is-active' : 'segmented-control__item'}
+                    onClick={() => setHistoryTab('audit')}
+                  >
+                    审计日志 &amp; CSV 导出
+                  </button>
                 </div>
               </div>
-              <HistoryTable items={history} devices={devices} />
+              {historyTab === 'tasks' ? (
+                <HistoryTable items={history} devices={devices} />
+              ) : (
+                <AuditLogsPanel
+                  devices={devices}
+                  logs={auditLogs}
+                  loading={auditLoading}
+                  onQuery={handleQueryAuditLogs}
+                  onExportCsv={handleExportAuditCsv}
+                />
+              )}
             </section>
           ) : null}
         </main>
       </div>
+
+      {/* Device Group / Profile / SyncMode Assignment Modal */}
+      <ModalDialog
+        open={Boolean(editDeviceModal)}
+        title={
+          editDeviceModal
+            ? `设备分组与同步策略 · ${getDeviceDisplayName(editDeviceModal)}`
+            : '设备分组与同步策略'
+        }
+        subtitle="可为单台设备指定别名、归属分组、直绑配置模板，以及独立覆盖同步策略（保留 ADB vs 云端托管）。"
+        onClose={() => setEditDeviceModal(null)}
+        footer={
+          <div className="modal-footer-right">
+            <button
+              type="button"
+              className="btn btn--ghost"
+              onClick={() => setEditDeviceModal(null)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="btn btn--primary"
+              disabled={busyAction === 'edit-device'}
+              onClick={() => void handleSaveEditDevice()}
+            >
+              {busyAction === 'edit-device' ? '正在保存...' : '保存设置'}
+            </button>
+          </div>
+        }
+      >
+        <div className="stack-form">
+          <div className="field">
+            <label htmlFor="ed-name">自定义设备别名（可选）</label>
+            <span id="ed-name-hint" className="field__hint">
+              留空则自动显示上报的厂商与型号
+            </span>
+            <input
+              id="ed-name"
+              type="text"
+              value={editDevName}
+              onChange={(e) => setEditDevName(e.target.value)}
+              placeholder="例如：3 号实验台联想平板"
+              aria-describedby="ed-name-hint"
+            />
+          </div>
+
+          <div className="field">
+            <label htmlFor="ed-group">所属分组</label>
+            <select
+              id="ed-group"
+              value={editDevGroupId}
+              onChange={(e) => setEditDevGroupId(e.target.value)}
+            >
+              <option value="">不分配分组</option>
+              {groups.map((g) => (
+                <option key={g.id} value={g.id}>
+                  {g.name} ({g.sync_mode === 'managed' ? '云端托管' : '保留 ADB'})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="field">
+            <label htmlFor="ed-sync">设备级配置同步策略</label>
+            <span id="ed-sync-hint" className="field__hint">
+              选择「仅监控 + OTA」后，即使所在分组开启了托管模式，此设备依然只返回 sync_action=&quot;none&quot;
+            </span>
+            <select
+              id="ed-sync"
+              value={editDevSyncMode}
+              onChange={(e) => setEditDevSyncMode(e.target.value as SyncMode)}
+              aria-describedby="ed-sync-hint"
+            >
+              <option value="inherit">继承分组策略（未分组时默认保留 ADB）</option>
+              <option value="monitor_only">仅监控 + 静默 OTA（强制 sync_action: none，保留 ADB）</option>
+              <option value="managed">云端托管配置（强制 sync_action: apply，自动同步模板）</option>
+            </select>
+          </div>
+
+          <div className="field">
+            <label htmlFor="ed-profile">直绑配置模板（可选，优先级高于分组模板）</label>
+            <select
+              id="ed-profile"
+              value={editDevProfileId}
+              onChange={(e) => setEditDevProfileId(e.target.value)}
+            >
+              <option value="">不直绑（使用所属分组模板）</option>
+              {profiles.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name} (v{p.version})
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+      </ModalDialog>
 
       {/* Device Telemetry & Capabilities Inspector Modal */}
       <ModalDialog
@@ -895,6 +1463,17 @@ export function App() {
                       <p className="cell-sub">暂无上报的能力标识。</p>
                     )}
                   </div>
+
+                  <TelemetryCharts
+                    samples={telemetrySamples}
+                    hours={telemetryHours}
+                    loading={telemetryLoading}
+                    isTv={(sys.form_factor || telemetryModalDevice.device_info?.form_factor) === 'tv'}
+                    onChangeHours={(h) => {
+                      setTelemetryHours(h);
+                      void loadTelemetryHistory(telemetryModalDevice.device_id, h);
+                    }}
+                  />
 
                   {mc ? (
                     <div className="telemetry-card">

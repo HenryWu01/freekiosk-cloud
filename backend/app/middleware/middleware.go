@@ -81,7 +81,8 @@ func (RequireAnyDevice) Handle(r *web.Request, next web.Next) *web.Response {
 	return next(r.WithContext(context.WithValue(r.Context(), deviceContextKey{}, dev)))
 }
 
-// RequireDeviceOrAdmin guards /api/v1/apks/{filename} for either enrolled devices or admin downloads.
+// RequireDeviceOrAdmin guards /api/v1/apks/{filename} for enrolled devices, admin downloads,
+// or signed time-limited Android Setup Wizard Provisioning QR URLs (?exp=...&sig=...).
 type RequireDeviceOrAdmin struct{}
 
 func (RequireDeviceOrAdmin) Handle(r *web.Request, next web.Next) *web.Response {
@@ -92,6 +93,11 @@ func (RequireDeviceOrAdmin) Handle(r *web.Request, next web.Next) *web.Response 
 	}
 	if dev := svc.AuthenticateAnyDevice(token); dev != nil {
 		return next(r.WithContext(context.WithValue(r.Context(), deviceContextKey{}, dev)))
+	}
+	filename := r.PathValue("filename")
+	q := r.URL.Query()
+	if svc.VerifyAPKDownloadSignature(filename, q.Get("exp"), q.Get("sig")) {
+		return next(r)
 	}
 	return web.JSON(map[string]any{
 		"error": "Unauthorized",

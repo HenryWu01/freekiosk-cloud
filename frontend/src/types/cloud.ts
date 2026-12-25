@@ -36,7 +36,6 @@ export interface DeviceTelemetry {
     cellular_network_type?: string;
     cellular_signal_dbm?: number;
     airplane_mode?: boolean;
-    // Backward compatibility with legacy mock payloads
     ssid?: string;
     type?: string;
     connected?: boolean;
@@ -72,8 +71,23 @@ export interface DeviceTelemetry {
   [key: string]: unknown;
 }
 
+export type SyncMode = 'inherit' | 'monitor_only' | 'managed';
+export type GroupSyncMode = 'monitor_only' | 'managed';
+
 export interface DeviceSummary {
   device_id: string;
+  name: string;
+  group_id: string | null;
+  group_name: string;
+  profile_id: string | null;
+  effective_profile_id: string;
+  effective_profile_name: string;
+  effective_profile_version: number;
+  profile_source: '' | 'device' | 'group' | string;
+  sync_mode: SyncMode;
+  effective_sync_mode: GroupSyncMode;
+  applied_profile_id: string;
+  applied_profile_version: number;
   created_at: string;
   last_seen_at: string | null;
   online: boolean;
@@ -88,6 +102,32 @@ export interface DeviceSummary {
   has_sensitive_config?: boolean;
   pending_commands: number;
   has_screenshot: boolean;
+}
+
+export interface GroupSummary {
+  id: string;
+  name: string;
+  description: string;
+  profile_id: string | null;
+  profile_name: string;
+  sync_mode: GroupSyncMode;
+  device_count: number;
+  online_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProfileSummary {
+  id: string;
+  name: string;
+  description: string;
+  version: number;
+  config: Record<string, unknown>;
+  has_sensitive_config: boolean;
+  group_count: number;
+  device_count: number;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface EnrollmentToken {
@@ -126,6 +166,8 @@ export interface OverviewResponse {
   https_ready: boolean;
   server_time: string;
   devices: DeviceSummary[];
+  groups: GroupSummary[];
+  profiles: ProfileSummary[];
   tokens: EnrollmentToken[];
   apks: APKInfo[];
   history: HistoryItem[];
@@ -158,6 +200,109 @@ export interface DeviceConfigResponse {
   sensitive_config?: SensitiveConfig | null;
 }
 
+export interface TelemetrySample {
+  recorded_at: string;
+  online: boolean;
+  battery_level: number | null;
+  battery_charging: boolean | null;
+  wifi_signal_dbm: number | null;
+  free_storage_mb: number | null;
+  free_memory_mb: number | null;
+  screen_on: boolean | null;
+  network_type: string;
+}
+
+export interface TelemetryHistoryResponse {
+  device_id: string;
+  hours: number;
+  samples: TelemetrySample[];
+}
+
+export interface ProvisioningQRResponse {
+  qr_payload: Record<string, unknown>;
+  qr_json: string;
+  download_url: string;
+  checksum_type: 'package' | 'signature';
+  checksum: string;
+  token: string;
+  expires_at: string;
+  https_ready: boolean;
+  warnings: string[];
+}
+
+export interface AlertRules {
+  enabled: boolean;
+  offline_threshold_seconds: number;
+  battery_low_percent: number;
+  storage_low_mb: number;
+  notify_on_online_recovery: boolean;
+  cooldown_minutes: number;
+}
+
+export type AlertChannelType =
+  | 'feishu'
+  | 'wecom'
+  | 'slack'
+  | 'discord'
+  | 'webhook'
+  | 'ntfy'
+  | 'email';
+
+export interface AlertChannelConfig {
+  url?: string;
+  secret?: string;
+  token?: string;
+  priority?: string;
+  smtp_host?: string;
+  smtp_port?: number;
+  smtp_username?: string;
+  smtp_password?: string;
+  from?: string;
+  to?: string;
+  use_tls?: boolean;
+}
+
+export interface AlertChannelSummary {
+  id: string;
+  name: string;
+  type: AlertChannelType;
+  enabled: boolean;
+  config: AlertChannelConfig;
+  has_secret: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AlertEvent {
+  id: number;
+  created_at: string;
+  device_id: string;
+  device_name: string;
+  rule_type: string;
+  severity: 'info' | 'warning' | 'critical' | string;
+  message: string;
+  delivered_count: number;
+  failed_count: number;
+  delivery_error: string;
+}
+
+export interface AlertsOverviewResponse {
+  rules: AlertRules;
+  channels: AlertChannelSummary[];
+  events: AlertEvent[];
+}
+
+export interface AuditLogItem {
+  id: number;
+  created_at: string;
+  actor: string;
+  category: string;
+  action: string;
+  device_id: string;
+  summary: string;
+  detail: string;
+}
+
 export interface QueueUpdateResponse {
   queued: number;
   download_url_preview: string;
@@ -166,10 +311,12 @@ export interface QueueUpdateResponse {
 
 export type NavSection =
   | 'overview'
+  | 'groups'
   | 'ota'
   | 'apks'
   | 'tokens'
   | 'commands'
+  | 'alerts'
   | 'history';
 
 export type ToastTone = 'info' | 'success' | 'warning' | 'error';
@@ -178,4 +325,28 @@ export interface ToastMessage {
   id: string;
   text: string;
   tone: ToastTone;
+}
+
+export function isDeviceOwnerCapable(dev: DeviceSummary): boolean {
+  if (typeof dev.telemetry?.app?.device_owner === 'boolean') {
+    return dev.telemetry.app.device_owner;
+  }
+  const caps = Array.isArray(dev.telemetry?.app?.capabilities)
+    ? dev.telemetry.app.capabilities
+    : Array.isArray(dev.device_info?.capabilities)
+      ? dev.device_info.capabilities
+      : [];
+  return caps.includes('device_owner');
+}
+
+export function getDeviceDisplayName(dev: DeviceSummary): string {
+  if (dev.name && dev.name.trim()) return dev.name.trim();
+  const sys = dev.telemetry?.system;
+  const label = [
+    sys?.manufacturer || dev.device_info?.manufacturer,
+    sys?.model || dev.device_info?.model,
+  ]
+    .filter(Boolean)
+    .join(' ');
+  return label || dev.device_id.slice(0, 8);
 }

@@ -83,14 +83,26 @@ type APKInfo struct {
 
 // DeviceSummary is the sanitized admin-facing representation of an enrolled device.
 type DeviceSummary struct {
-	DeviceID         string         `json:"device_id"`
-	CreatedAt        string         `json:"created_at"`
-	LastSeenAt       *string        `json:"last_seen_at"`
-	Online           bool           `json:"online"`
-	UnenrolledAt     *string        `json:"unenrolled_at"`
-	ForceUnenroll    bool           `json:"force_unenroll"`
-	DeviceInfo       map[string]any `json:"device_info"`
-	Telemetry        map[string]any `json:"telemetry"`
+	DeviceID                  string         `json:"device_id"`
+	Name                      string         `json:"name"`
+	GroupID                   *string        `json:"group_id"`
+	GroupName                 string         `json:"group_name"`
+	ProfileID                 *string        `json:"profile_id"`
+	EffectiveProfileID        string         `json:"effective_profile_id"`
+	EffectiveProfileName      string         `json:"effective_profile_name"`
+	EffectiveProfileVersion   int            `json:"effective_profile_version"`
+	ProfileSource             string         `json:"profile_source"`
+	SyncMode                  string         `json:"sync_mode"`
+	EffectiveSyncMode         string         `json:"effective_sync_mode"`
+	AppliedProfileID          string         `json:"applied_profile_id"`
+	AppliedProfileVersion     int            `json:"applied_profile_version"`
+	CreatedAt                 string         `json:"created_at"`
+	LastSeenAt                *string        `json:"last_seen_at"`
+	Online                    bool           `json:"online"`
+	UnenrolledAt              *string        `json:"unenrolled_at"`
+	ForceUnenroll             bool           `json:"force_unenroll"`
+	DeviceInfo                map[string]any `json:"device_info"`
+	Telemetry                 map[string]any `json:"telemetry"`
 	ConfigVersion             int            `json:"config_version"`
 	ConfigUpdatedAt           *string        `json:"config_updated_at"`
 	HasPendingConfig          bool           `json:"has_pending_config"`
@@ -326,12 +338,26 @@ func (s *CloudService) PendingCountFor(deviceID string) int {
 	return int(pendingUpdates + pendingCommands)
 }
 
-// ResolveTargetDeviceIDs expands "all" or a single device ID to active device IDs.
+// ResolveTargetDeviceIDs expands "all", "group:<id>", or a single device ID to active device IDs.
 func (s *CloudService) ResolveTargetDeviceIDs(target string) []string {
 	target = strings.TrimSpace(target)
 	if target == "" || target == "all" {
 		var devices []models.Device
 		s.DB.Select("device_id").Where("unenrolled_at IS NULL").Find(&devices)
+		ids := make([]string, 0, len(devices))
+		for _, d := range devices {
+			ids = append(ids, d.DeviceID)
+		}
+		return ids
+	}
+
+	if strings.HasPrefix(target, "group:") {
+		groupID := strings.TrimSpace(strings.TrimPrefix(target, "group:"))
+		if groupID == "" {
+			return nil
+		}
+		var devices []models.Device
+		s.DB.Select("device_id").Where("group_id = ? AND unenrolled_at IS NULL", groupID).Find(&devices)
 		ids := make([]string, 0, len(devices))
 		for _, d := range devices {
 			ids = append(ids, d.DeviceID)
@@ -364,16 +390,42 @@ func (s *CloudService) SanitizeDeviceForAdmin(dev *models.Device) DeviceSummary 
 		unenrolledStr = &str
 	}
 
+	resolved := s.ResolveDeviceSync(dev)
+	effProfID := ""
+	effProfName := ""
+	effProfVer := 0
+	if resolved.Profile != nil {
+		effProfID = resolved.Profile.ID
+		effProfName = resolved.Profile.Name
+		effProfVer = resolved.Profile.Version
+	}
+	syncMode := dev.SyncMode
+	if syncMode == "" {
+		syncMode = SyncModeInherit
+	}
+
 	_, screenshotErr := os.Stat(s.ScreenshotPath(dev.DeviceID))
 	return DeviceSummary{
-		DeviceID:         dev.DeviceID,
-		CreatedAt:        FormatTime(dev.CreatedAt),
-		LastSeenAt:       lastSeenStr,
-		Online:           online,
-		UnenrolledAt:     unenrolledStr,
-		ForceUnenroll:    dev.ForceUnenroll,
-		DeviceInfo:       DecodeJSONMap(dev.DeviceInfoJSON),
-		Telemetry:        DecodeJSONMap(dev.TelemetryJSON),
+		DeviceID:                  dev.DeviceID,
+		Name:                      dev.Name,
+		GroupID:                   dev.GroupID,
+		GroupName:                 resolved.GroupName,
+		ProfileID:                 dev.ProfileID,
+		EffectiveProfileID:        effProfID,
+		EffectiveProfileName:      effProfName,
+		EffectiveProfileVersion:   effProfVer,
+		ProfileSource:             resolved.ProfileSource,
+		SyncMode:                  syncMode,
+		EffectiveSyncMode:         resolved.EffectiveSyncMode,
+		AppliedProfileID:          dev.AppliedProfileID,
+		AppliedProfileVersion:     dev.AppliedProfileVersion,
+		CreatedAt:                 FormatTime(dev.CreatedAt),
+		LastSeenAt:                lastSeenStr,
+		Online:                    online,
+		UnenrolledAt:              unenrolledStr,
+		ForceUnenroll:             dev.ForceUnenroll,
+		DeviceInfo:                DecodeJSONMap(dev.DeviceInfoJSON),
+		Telemetry:                 DecodeJSONMap(dev.TelemetryJSON),
 		ConfigVersion:             dev.ConfigVersion,
 		ConfigUpdatedAt:           dev.ConfigUpdatedAt,
 		HasPendingConfig:          dev.PendingConfigJSON != "" || dev.PendingSensitiveConfigEnc != "",

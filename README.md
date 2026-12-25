@@ -5,7 +5,12 @@ A self-hosted lightweight FreeKiosk Cloud server built with:
 - **Backend (`backend/`)**: **Go 1.27+**, **GORM** (`gorm.io/gorm` + pure-Go SQLite `github.com/glebarez/sqlite`), and **Official Laravel for Go** (`go.laravel.com`).
 - **Frontend (`frontend/`)**: **React 19 + TypeScript + Vite** admin console with a blue-and-white operational UI.
 
-It implements the FreeKiosk Cloud device wire protocol (`CloudSyncService.ts` & `CloudCommandService.ts`) so you can push **silent OTA APK updates** (both FreeKiosk self-updates and managed third-party apps like `com.example.kioskapp`), capture screenshots, and issue remote commands while **preserving all local / ADB configurations** (`sync_action: "none"` by default).
+It implements the FreeKiosk Cloud device wire protocol (`CloudSyncService.ts` & `CloudCommandService.ts`) plus full **Fleet Management** capabilities:
+
+- **Device Groups & Config Profiles**: Organize devices by site/line, push OTA or commands to a whole group (`group:<id>`), author reusable structured FreeKiosk config templates (with visual form + raw JSON), and toggle per-group/per-device sync mode between **Monitor Only (`sync_action: "none"`, preserves ADB)** and **Managed (`sync_action: "apply"`)**.
+- **Zero-Touch Provisioning QR**: Generate Android Device Owner setup-wizard QR codes with auto-computed `PACKAGE_CHECKSUM`, time-limited HMAC-signed APK download URLs, Wi-Fi onboarding, and `ADMIN_EXTRAS_BUNDLE` (`enroll_token`, `cloud_url`, `org_id`).
+- **Alerts & Notification Engine**: Background 30s monitor for offline transitions, online recovery, low battery, and low storage with cooldown deduplication and delivery to **Feishu**, **WeCom**, **Slack**, **Discord**, **signed Webhooks (`X-FreeKiosk-Signature`)**, **ntfy**, and **Email (SMTP)**.
+- **Audit Logs, CSV Export, Capability-Aware UI & Telemetry History**: Full searchable activity audit log with UTF-8 CSV export, capability-gated OTA/reboot actions, AES-256-GCM encrypted `sensitive_config` (including one-way remote PIN reset), and 7-day telemetry sparkline charts.
 
 ---
 

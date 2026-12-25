@@ -1,10 +1,22 @@
 import type {
+  AlertChannelConfig,
+  AlertChannelType,
+  AlertRules,
+  AlertsOverviewResponse,
   APKInfo,
+  AuditLogItem,
   DeviceConfigResponse,
+  DeviceSummary,
   EnrollmentToken,
+  GroupSummary,
+  GroupSyncMode,
   OverviewResponse,
+  ProfileSummary,
+  ProvisioningQRResponse,
   QueueUpdateResponse,
   SensitiveConfig,
+  SyncMode,
+  TelemetryHistoryResponse,
 } from '../types/cloud';
 
 export class ApiError extends Error {
@@ -186,6 +198,252 @@ export class CloudApiClient {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
+  }
+
+  // ─── Fleet: Device Assignment & Telemetry History ───────────────────────
+
+  updateDevice(
+    deviceId: string,
+    payload: {
+      name?: string;
+      group_id?: string;
+      profile_id?: string;
+      sync_mode?: SyncMode;
+    },
+  ): Promise<DeviceSummary> {
+    return this.requestJSON<DeviceSummary>(
+      `/admin/devices/${encodeURIComponent(deviceId)}`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  getDeviceTelemetry(
+    deviceId: string,
+    hours = 24,
+  ): Promise<TelemetryHistoryResponse> {
+    return this.requestJSON<TelemetryHistoryResponse>(
+      `/admin/devices/${encodeURIComponent(deviceId)}/telemetry?hours=${hours}`,
+    );
+  }
+
+  // ─── Fleet: Groups & Config Profiles ────────────────────────────────────
+
+  createGroup(payload: {
+    name: string;
+    description?: string;
+    profile_id?: string | null;
+    sync_mode: GroupSyncMode;
+  }): Promise<GroupSummary> {
+    return this.requestJSON<GroupSummary>('/admin/groups', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  updateGroup(
+    groupId: string,
+    payload: {
+      name?: string;
+      description?: string;
+      profile_id?: string;
+      sync_mode?: GroupSyncMode;
+    },
+  ): Promise<GroupSummary> {
+    return this.requestJSON<GroupSummary>(
+      `/admin/groups/${encodeURIComponent(groupId)}`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  deleteGroup(groupId: string): Promise<{ status: string }> {
+    return this.requestJSON(`/admin/groups/${encodeURIComponent(groupId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  createProfile(payload: {
+    name: string;
+    description?: string;
+    config: Record<string, unknown>;
+    sensitive_config?: SensitiveConfig;
+  }): Promise<ProfileSummary> {
+    return this.requestJSON<ProfileSummary>('/admin/profiles', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  updateProfile(
+    profileId: string,
+    payload: {
+      name?: string;
+      description?: string;
+      config?: Record<string, unknown>;
+      sensitive_config?: SensitiveConfig;
+      clear_sensitive_config?: boolean;
+    },
+  ): Promise<ProfileSummary> {
+    return this.requestJSON<ProfileSummary>(
+      `/admin/profiles/${encodeURIComponent(profileId)}`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  deleteProfile(profileId: string): Promise<{ status: string }> {
+    return this.requestJSON(`/admin/profiles/${encodeURIComponent(profileId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  // ─── Provisioning QR ────────────────────────────────────────────────────
+
+  generateProvisioningQR(payload: {
+    apk_filename?: string;
+    apk_url?: string;
+    signature_checksum?: string;
+    package_checksum?: string;
+    token?: string;
+    auto_create_token?: boolean;
+    token_reusable?: boolean;
+    token_ttl_hours?: number;
+    token_note?: string;
+    wifi_ssid?: string;
+    wifi_password?: string;
+    wifi_security_type?: string;
+    wifi_hidden?: boolean;
+    skip_encryption?: boolean;
+    leave_system_apps?: boolean;
+    locale?: string;
+    time_zone?: string;
+  }): Promise<ProvisioningQRResponse> {
+    return this.requestJSON<ProvisioningQRResponse>('/admin/provisioning-qr', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  // ─── Alerts & Notifications ─────────────────────────────────────────────
+
+  getAlerts(): Promise<AlertsOverviewResponse> {
+    return this.requestJSON<AlertsOverviewResponse>('/admin/alerts');
+  }
+
+  updateAlertRules(rules: AlertRules): Promise<AlertRules> {
+    return this.requestJSON<AlertRules>('/admin/alerts/rules', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(rules),
+    });
+  }
+
+  createAlertChannel(payload: {
+    name: string;
+    type: AlertChannelType;
+    enabled: boolean;
+    config: AlertChannelConfig;
+  }): Promise<{ id: string }> {
+    return this.requestJSON<{ id: string }>('/admin/alerts/channels', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  updateAlertChannel(
+    channelId: string,
+    payload: {
+      name?: string;
+      enabled?: boolean;
+      config?: AlertChannelConfig;
+    },
+  ): Promise<{ id: string }> {
+    return this.requestJSON<{ id: string }>(
+      `/admin/alerts/channels/${encodeURIComponent(channelId)}`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  deleteAlertChannel(channelId: string): Promise<{ status: string }> {
+    return this.requestJSON(
+      `/admin/alerts/channels/${encodeURIComponent(channelId)}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  testAlertChannel(channelId: string): Promise<{ status: string }> {
+    return this.requestJSON(
+      `/admin/alerts/channels/${encodeURIComponent(channelId)}/test`,
+      { method: 'POST' },
+    );
+  }
+
+  evaluateAlertsNow(): Promise<{ triggered: number }> {
+    return this.requestJSON<{ triggered: number }>('/admin/alerts/evaluate', {
+      method: 'POST',
+    });
+  }
+
+  // ─── Audit Logs & CSV Export ────────────────────────────────────────────
+
+  getAuditLogs(params: {
+    q?: string;
+    category?: string;
+    device_id?: string;
+    limit?: number;
+  }): Promise<{ logs: AuditLogItem[] }> {
+    const qs = new URLSearchParams();
+    if (params.q) qs.set('q', params.q);
+    if (params.category && params.category !== 'all') qs.set('category', params.category);
+    if (params.device_id) qs.set('device_id', params.device_id);
+    if (params.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.requestJSON<{ logs: AuditLogItem[] }>(`/admin/audit-logs${suffix}`);
+  }
+
+  async downloadAuditLogsCSV(params: {
+    q?: string;
+    category?: string;
+    device_id?: string;
+  }): Promise<void> {
+    const qs = new URLSearchParams();
+    if (params.q) qs.set('q', params.q);
+    if (params.category && params.category !== 'all') qs.set('category', params.category);
+    if (params.device_id) qs.set('device_id', params.device_id);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const res = await fetch(this.url(`/admin/audit-logs/export.csv${suffix}`), {
+      headers: this.headers(),
+    });
+    if (!res.ok) {
+      throw new ApiError(res.status, `导出 CSV 失败 (HTTP ${res.status})`);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `freekiosk-audit-logs-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
   }
 }
 

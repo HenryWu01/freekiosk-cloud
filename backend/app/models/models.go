@@ -6,7 +6,8 @@ import (
 	"gorm.io/gorm"
 )
 
-// Setting persists server-level metadata such as generated admin token and organization name.
+// Setting persists server-level metadata such as generated admin token, encryption key,
+// organization name, and alert rule thresholds.
 type Setting struct {
 	Key       string    `gorm:"primaryKey;size:128" json:"key"`
 	Value     string    `gorm:"type:text;not null" json:"value"`
@@ -24,12 +25,45 @@ type EnrollmentToken struct {
 	CreatedAt  time.Time  `gorm:"index" json:"created_at"`
 }
 
-// Device represents an enrolled FreeKiosk tablet/device.
-// By default PendingConfigJSON is empty so /heartbeat/ always returns sync_action: "none"
-// and never overwrites local or ADB configuration.
+// ConfigProfile stores a reusable FreeKiosk configuration template (nested general/display/security/advanced JSON)
+// plus optional AES-256-GCM encrypted sensitive_config secrets.
+type ConfigProfile struct {
+	ID                 string    `gorm:"primaryKey;size:64" json:"id"`
+	Name               string    `gorm:"size:128;not null" json:"name"`
+	Description        string    `gorm:"size:512;not null;default:''" json:"description"`
+	ConfigJSON         string    `gorm:"type:text;not null;default:'{}'" json:"-"`
+	SensitiveConfigEnc string    `gorm:"type:text;not null;default:''" json:"-"`
+	Version            int       `gorm:"not null;default:1" json:"version"`
+	CreatedAt          time.Time `json:"created_at"`
+	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+// DeviceGroup organizes kiosks by site/floor/line for bulk OTA, bulk commands, and shared ConfigProfile binding.
+// SyncMode defaults to "monitor_only" (sync_action: "none", preserving ADB/local settings) or "managed" (auto-apply profile).
+type DeviceGroup struct {
+	ID          string    `gorm:"primaryKey;size:64" json:"id"`
+	Name        string    `gorm:"size:128;not null" json:"name"`
+	Description string    `gorm:"size:512;not null;default:''" json:"description"`
+	ProfileID   *string   `gorm:"index;size:64" json:"profile_id"`
+	SyncMode    string    `gorm:"size:32;not null;default:'monitor_only'" json:"sync_mode"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+// Device represents an enrolled FreeKiosk tablet/TV.
+// SyncMode: "inherit" (inherits Group SyncMode, or "monitor_only" if ungrouped), "monitor_only", or "managed".
 type Device struct {
-	DeviceID             string     `gorm:"primaryKey;size:64" json:"device_id"`
-	APIKeyHash           string     `gorm:"uniqueIndex;size:64;not null" json:"-"`
+	DeviceID                  string     `gorm:"primaryKey;size:64" json:"device_id"`
+	Name                      string     `gorm:"size:128;not null;default:''" json:"name"`
+	GroupID                   *string    `gorm:"index;size:64" json:"group_id"`
+	ProfileID                 *string    `gorm:"index;size:64" json:"profile_id"`
+	SyncMode                  string     `gorm:"size:32;not null;default:'inherit'" json:"sync_mode"`
+	AppliedProfileID          string     `gorm:"size:64;not null;default:''" json:"applied_profile_id"`
+	AppliedProfileVersion     int        `gorm:"not null;default:0" json:"applied_profile_version"`
+	PendingProfileID          string     `gorm:"size:64;not null;default:''" json:"-"`
+	PendingProfileVersion     int        `gorm:"not null;default:0" json:"-"`
+	LastOnlineState           string     `gorm:"size:16;not null;default:'online'" json:"-"`
+	APIKeyHash                string     `gorm:"uniqueIndex;size:64;not null" json:"-"`
 	DeviceInfoJSON            string     `gorm:"type:text;not null;default:'{}'" json:"-"`
 	TelemetryJSON             string     `gorm:"type:text;not null;default:'{}'" json:"-"`
 	ConfigJSON                string     `gorm:"type:text;not null;default:''" json:"-"`
@@ -39,12 +73,12 @@ type Device struct {
 	PendingConfigJSON         string     `gorm:"type:text;not null;default:''" json:"-"`
 	PendingSensitiveConfigEnc string     `gorm:"type:text;not null;default:''" json:"-"`
 	PendingConfigVersion      int        `gorm:"not null;default:0" json:"-"`
-	ForceUnenroll        bool       `gorm:"not null;default:false" json:"force_unenroll"`
-	LastSeenAt           *time.Time `gorm:"index" json:"last_seen_at"`
-	LastScreenshotAt     *time.Time `json:"last_screenshot_at"`
-	UnenrolledAt         *time.Time `gorm:"index" json:"unenrolled_at"`
-	CreatedAt            time.Time  `json:"created_at"`
-	UpdatedAt            time.Time  `json:"updated_at"`
+	ForceUnenroll             bool       `gorm:"not null;default:false" json:"force_unenroll"`
+	LastSeenAt                *time.Time `gorm:"index" json:"last_seen_at"`
+	LastScreenshotAt          *time.Time `json:"last_screenshot_at"`
+	UnenrolledAt              *time.Time `gorm:"index" json:"unenrolled_at"`
+	CreatedAt                 time.Time  `json:"created_at"`
+	UpdatedAt                 time.Time  `json:"updated_at"`
 }
 
 // ApkUpdate represents a queued or executed silent OTA APK installation (FreeKiosk self-update or managed app).
@@ -79,13 +113,72 @@ type DeviceCommand struct {
 	CompletedAt  *time.Time `json:"completed_at"`
 }
 
+// TelemetrySnapshot records periodic historical telemetry samples for diagnosing battery/network/storage issues.
+type TelemetrySnapshot struct {
+	ID              uint      `gorm:"primaryKey;autoIncrement" json:"id"`
+	DeviceID        string    `gorm:"index:idx_tel_dev_time;size:64;not null" json:"device_id"`
+	RecordedAt      time.Time `gorm:"index:idx_tel_dev_time;not null" json:"recorded_at"`
+	Online          bool      `gorm:"not null;default:true" json:"online"`
+	BatteryLevel    *int      `json:"battery_level"`
+	BatteryCharging *bool     `json:"battery_charging"`
+	WifiSignalDbm   *int      `json:"wifi_signal_dbm"`
+	FreeStorageMB   *int      `json:"free_storage_mb"`
+	FreeMemoryMB    *int      `json:"free_memory_mb"`
+	ScreenOn        *bool     `json:"screen_on"`
+	NetworkType     string    `gorm:"size:32;not null;default:''" json:"network_type"`
+}
+
+// AuditLog records fleet and operator events for search and CSV export.
+type AuditLog struct {
+	ID         uint      `gorm:"primaryKey;autoIncrement" json:"id"`
+	CreatedAt  time.Time `gorm:"index;not null" json:"created_at"`
+	Actor      string    `gorm:"size:64;not null" json:"actor"`
+	Category   string    `gorm:"index;size:32;not null" json:"category"`
+	Action     string    `gorm:"index;size:64;not null" json:"action"`
+	DeviceID   string    `gorm:"index;size:64;not null;default:''" json:"device_id"`
+	Summary    string    `gorm:"size:255;not null" json:"summary"`
+	DetailJSON string    `gorm:"type:text;not null;default:''" json:"detail"`
+}
+
+// AlertChannel configures an outbound notification target (Webhook, Feishu, WeCom, Slack, Discord, ntfy, Email).
+// Secrets/credentials are stored AES-256-GCM encrypted in ConfigEnc.
+type AlertChannel struct {
+	ID        string    `gorm:"primaryKey;size:64" json:"id"`
+	Name      string    `gorm:"size:128;not null" json:"name"`
+	Type      string    `gorm:"size:32;not null" json:"type"`
+	Enabled   bool      `gorm:"not null;default:true" json:"enabled"`
+	ConfigEnc string    `gorm:"type:text;not null" json:"-"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// AlertEvent logs triggered alerts and cooldown state per device and rule.
+type AlertEvent struct {
+	ID             uint      `gorm:"primaryKey;autoIncrement" json:"id"`
+	CreatedAt      time.Time `gorm:"index;not null" json:"created_at"`
+	DeviceID       string    `gorm:"index:idx_alert_dev_rule;size:64;not null" json:"device_id"`
+	DeviceName     string    `gorm:"size:128;not null" json:"device_name"`
+	RuleType       string    `gorm:"index:idx_alert_dev_rule;size:32;not null" json:"rule_type"`
+	Severity       string    `gorm:"size:16;not null" json:"severity"`
+	Message        string    `gorm:"size:512;not null" json:"message"`
+	DeliveredCount int       `gorm:"not null;default:0" json:"delivered_count"`
+	FailedCount    int       `gorm:"not null;default:0" json:"failed_count"`
+	DeliveryError  string    `gorm:"type:text;not null;default:''" json:"delivery_error"`
+}
+
 // AutoMigrate initializes or upgrades all GORM database tables.
 func AutoMigrate(db *gorm.DB) error {
 	return db.AutoMigrate(
 		&Setting{},
 		&EnrollmentToken{},
+		&ConfigProfile{},
+		&DeviceGroup{},
 		&Device{},
 		&ApkUpdate{},
 		&DeviceCommand{},
+		&TelemetrySnapshot{},
+		&AuditLog{},
+		&AlertChannel{},
+		&AlertEvent{},
 	)
 }

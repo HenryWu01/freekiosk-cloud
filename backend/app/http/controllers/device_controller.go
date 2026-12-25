@@ -111,6 +111,8 @@ func Enroll(r *web.Request) *web.Response {
 		return jsonErr(http.StatusInternalServerError, "Failed to enroll device")
 	}
 
+	svc.RecordAudit("device:"+deviceID, "device", "device.enrolled", deviceID, "新设备完成云端注册", infoMap)
+
 	return jsonRes(http.StatusOK, map[string]any{
 		"device_id":         deviceID,
 		"api_key":           apiKey,
@@ -134,7 +136,9 @@ func Heartbeat(r *web.Request) *web.Response {
 	}
 
 	now := time.Now().UTC()
+	svc.NotifyOnlineRecovery(dev)
 	dev.LastSeenAt = &now
+	dev.LastOnlineState = "online"
 
 	// Separate config metadata from telemetry fields
 	telemetry := map[string]any{}
@@ -148,6 +152,7 @@ func Heartbeat(r *web.Request) *web.Response {
 	}
 	if len(telemetry) > 0 {
 		dev.TelemetryJSON = services.EncodeJSON(telemetry)
+		svc.RecordTelemetrySnapshot(dev.DeviceID, telemetry, now)
 	}
 	if cfgVal, ok := body["config"]; ok {
 		if cfgMap, ok := cfgVal.(map[string]any); ok {
@@ -189,12 +194,21 @@ func Heartbeat(r *web.Request) *web.Response {
 		}
 	}
 
-	shouldApplyConfig := dev.PendingConfigJSON != "" || dev.PendingSensitiveConfigEnc != ""
+	// Confirm managed profile delivery if device reported the version we pushed
+	if dev.PendingProfileID != "" && dev.PendingConfigVersion > 0 && reportedVersion >= dev.PendingConfigVersion {
+		dev.AppliedProfileID = dev.PendingProfileID
+		dev.AppliedProfileVersion = dev.PendingProfileVersion
+		dev.PendingProfileID = ""
+		dev.PendingProfileVersion = 0
+	}
+
+	hasOneShot := dev.PendingConfigJSON != "" || dev.PendingSensitiveConfigEnc != ""
 	var pendingConfig any
 	var pendingSensitive any
 	syncAction := "none"
 	respConfigVersion := reportedVersion
-	if shouldApplyConfig {
+
+	if hasOneShot {
 		syncAction = "apply"
 		if dev.PendingConfigJSON != "" {
 			pendingConfig = services.DecodeJSONAny(dev.PendingConfigJSON)
@@ -211,6 +225,33 @@ func Heartbeat(r *web.Request) *web.Response {
 			}
 		}
 		respConfigVersion = dev.PendingConfigVersion
+	} else {
+		// Check Managed Profile auto-sync ONLY when effective SyncMode == "managed"
+		resolved := svc.ResolveDeviceSync(dev)
+		if resolved.EffectiveSyncMode == services.SyncModeManaged && resolved.Profile != nil {
+			prof := resolved.Profile
+			if dev.AppliedProfileID != prof.ID || dev.AppliedProfileVersion < prof.Version {
+				targetVer := reportedVersion + 1
+				if prof.Version > targetVer {
+					targetVer = prof.Version
+				}
+				baseCfg := services.DecodeJSONMap(dev.ConfigJSON)
+				profCfg := services.DecodeJSONMap(prof.ConfigJSON)
+				mergedCfg := services.DeepMergeMap(baseCfg, profCfg)
+
+				syncAction = "apply"
+				pendingConfig = mergedCfg
+				if prof.SensitiveConfigEnc != "" {
+					if dec, err := svc.DecryptJSONMap(prof.SensitiveConfigEnc); err == nil && len(dec) > 0 {
+						pendingSensitive = dec
+					}
+				}
+				respConfigVersion = targetVer
+				dev.PendingProfileID = prof.ID
+				dev.PendingProfileVersion = prof.Version
+				dev.PendingConfigVersion = targetVer
+			}
+		}
 	}
 
 	forceUnenroll := dev.ForceUnenroll
@@ -403,6 +444,10 @@ func CommandResult(r *web.Request) *web.Response {
 		if err := svc.DB.Save(&updateRec).Error; err != nil {
 			return jsonErr(http.StatusInternalServerError, "Failed to record update result")
 		}
+		svc.RecordAudit("device:"+dev.DeviceID, "ota", "ota."+status, dev.DeviceID, fmt.Sprintf("静默安装 %s 结果：%s", updateRec.PackageName, status), map[string]any{
+			"command_id":    commandID,
+			"error_message": body.ErrorMessage,
+		})
 		return jsonRes(http.StatusOK, map[string]any{"status": "ok"})
 	}
 
@@ -416,6 +461,10 @@ func CommandResult(r *web.Request) *web.Response {
 		if err := svc.DB.Save(&cmdRec).Error; err != nil {
 			return jsonErr(http.StatusInternalServerError, "Failed to record command result")
 		}
+		svc.RecordAudit("device:"+dev.DeviceID, "command", "command."+status, dev.DeviceID, fmt.Sprintf("指令 %s 执行结果：%s", cmdRec.Type, status), map[string]any{
+			"command_id":    commandID,
+			"error_message": body.ErrorMessage,
+		})
 		return jsonRes(http.StatusOK, map[string]any{"status": "ok"})
 	}
 
@@ -494,6 +543,7 @@ func Unenroll(r *web.Request) *web.Response {
 	if err := svc.DB.Save(dev).Error; err != nil {
 		return jsonErr(http.StatusInternalServerError, "Failed to unenroll device")
 	}
+	svc.RecordAudit("device:"+dev.DeviceID, "device", "device.unenrolled", dev.DeviceID, fmt.Sprintf("设备 %s 主动解除云端绑定", services.DeviceDisplayName(dev)), nil)
 	return jsonRes(http.StatusOK, map[string]any{"status": "ok"})
 }
 

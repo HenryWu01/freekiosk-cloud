@@ -115,6 +115,8 @@ func Overview(r *web.Request) *web.Response {
 		"https_ready":       strings.HasPrefix(strings.ToLower(baseURL), "https://"),
 		"server_time":       services.FormatTime(time.Now().UTC()),
 		"devices":           deviceSummaries,
+		"groups":            svc.ListGroups(),
+		"profiles":          svc.ListProfiles(),
 		"tokens":            tokens,
 		"apks":              apks,
 		"history":           history,
@@ -166,6 +168,7 @@ func CreateToken(r *web.Request) *web.Response {
 	if err := svc.DB.Create(&rec).Error; err != nil {
 		return jsonErr(http.StatusInternalServerError, "Failed to create enrollment token")
 	}
+	svc.RecordAudit("admin", "token", "token.created", "", fmt.Sprintf("生成注册令牌（%s）", rec.Note), map[string]any{"reusable": rec.Reusable})
 	return jsonRes(http.StatusCreated, rec)
 }
 
@@ -174,6 +177,7 @@ func DeleteToken(r *web.Request) *web.Response {
 	svc := services.From(r)
 	token := r.PathValue("token")
 	svc.DB.Delete(&models.EnrollmentToken{}, "token = ?", token)
+	svc.RecordAudit("admin", "token", "token.deleted", "", "撤销设备注册令牌", nil)
 	return jsonRes(http.StatusOK, map[string]any{"status": "deleted"})
 }
 
@@ -277,6 +281,10 @@ func PushDeviceConfig(r *web.Request) *web.Response {
 	if err := svc.DB.Save(&dev).Error; err != nil {
 		return jsonErr(http.StatusInternalServerError, "Failed to queue config")
 	}
+	svc.RecordAudit("admin", "config", "config.pushed", dev.DeviceID, fmt.Sprintf("向设备 %s 排队单次配置下发 (v%d)", services.DeviceDisplayName(&dev), dev.PendingConfigVersion), map[string]any{
+		"has_config":           body.Config != nil,
+		"has_sensitive_config": len(cleanSens) > 0,
+	})
 
 	return jsonRes(http.StatusOK, map[string]any{
 		"status":         "queued",
@@ -299,6 +307,7 @@ func ForceUnenrollDevice(r *web.Request) *web.Response {
 	if err := svc.DB.Save(&dev).Error; err != nil {
 		return jsonErr(http.StatusInternalServerError, "Failed to queue force unenroll")
 	}
+	svc.RecordAudit("admin", "device", "device.force_unenroll", dev.DeviceID, fmt.Sprintf("排队强制解绑设备 %s", services.DeviceDisplayName(&dev)), nil)
 	return jsonRes(http.StatusOK, map[string]any{"status": "queued"})
 }
 
@@ -310,10 +319,12 @@ func DeleteDevice(r *web.Request) *web.Response {
 	_ = svc.DB.Transaction(func(tx *gorm.DB) error {
 		tx.Delete(&models.ApkUpdate{}, "device_id = ?", deviceID)
 		tx.Delete(&models.DeviceCommand{}, "device_id = ?", deviceID)
+		tx.Delete(&models.TelemetrySnapshot{}, "device_id = ?", deviceID)
 		tx.Delete(&models.Device{}, "device_id = ?", deviceID)
 		return nil
 	})
 	_ = os.Remove(svc.ScreenshotPath(deviceID))
+	svc.RecordAudit("admin", "device", "device.deleted", deviceID, fmt.Sprintf("删除设备记录 %s", deviceID), nil)
 	return jsonRes(http.StatusOK, map[string]any{"status": "deleted"})
 }
 
@@ -384,6 +395,7 @@ func UploadAPK(r *web.Request) *web.Response {
 		return jsonErr(http.StatusBadRequest, err.Error())
 	}
 
+	svc.RecordAudit("admin", "apk", "apk.uploaded", "", fmt.Sprintf("上传安装包 %s (%d bytes)", info.Filename, info.SizeBytes), map[string]any{"sha256": info.SHA256})
 	return jsonRes(http.StatusCreated, map[string]any{
 		"filename":   info.Filename,
 		"size_bytes": info.SizeBytes,
@@ -399,6 +411,7 @@ func DeleteAPK(r *web.Request) *web.Response {
 		return jsonErr(http.StatusBadRequest, "Invalid APK filename")
 	}
 	_ = os.Remove(filePath)
+	svc.RecordAudit("admin", "apk", "apk.deleted", "", fmt.Sprintf("删除安装包 %s", filepath.Base(filePath)), nil)
 	return jsonRes(http.StatusOK, map[string]any{"status": "deleted"})
 }
 
@@ -505,6 +518,12 @@ func QueueUpdates(r *web.Request) *web.Response {
 	if !strings.HasPrefix(strings.ToLower(previewURL), "https://") {
 		warning = "Resolved download_url is HTTP; FreeKiosk ManagedAppInstaller requires HTTPS. Set PUBLIC_BASE_URL=https://... or put this server behind Caddy/Nginx/Cloudflare Tunnel."
 	}
+
+	svc.RecordAudit("admin", "ota", "ota.queued", target, fmt.Sprintf("向 %d 台设备推送静默更新 %s (%s)", len(created), pkg, apkFilename), map[string]any{
+		"target":       target,
+		"package_name": pkg,
+		"queued":       len(created),
+	})
 
 	return jsonRes(http.StatusCreated, map[string]any{
 		"queued":               len(created),
@@ -627,6 +646,12 @@ func QueueCommands(r *web.Request) *web.Response {
 	if err != nil {
 		return jsonErr(http.StatusInternalServerError, "Failed to queue commands")
 	}
+
+	svc.RecordAudit("admin", "command", "command.queued", target, fmt.Sprintf("向 %d 台设备下发指令 %s", len(created), cmdType), map[string]any{
+		"target": target,
+		"type":   cmdType,
+		"params": maskSensitiveParamsJSON(cmdType, paramsJSON),
+	})
 
 	return jsonRes(http.StatusCreated, map[string]any{
 		"queued":   len(created),

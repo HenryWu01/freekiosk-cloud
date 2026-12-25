@@ -107,6 +107,10 @@ func main() {
 	}
 	fmt.Println("")
 
+	monitorCtx, cancelMonitor := context.WithCancel(context.Background())
+	defer cancelMonitor()
+	srv.Service.StartAlertMonitor(monitorCtx)
+
 	errCh := make(chan error, 1)
 	go func() {
 		if isNativeTLS {
@@ -122,6 +126,7 @@ func main() {
 	select {
 	case sig := <-sigCh:
 		log.Printf("Received signal %s, shutting down...", sig)
+		cancelMonitor()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := httpServer.Shutdown(ctx); err != nil {

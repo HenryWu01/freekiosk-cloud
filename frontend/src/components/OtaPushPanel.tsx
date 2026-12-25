@@ -1,14 +1,22 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Rocket, TriangleAlert, ShieldCheck } from 'lucide-react';
-import type { APKInfo, DeviceSummary } from '../types/cloud';
+import { Rocket, ShieldCheck, TriangleAlert } from 'lucide-react';
+import {
+  getDeviceDisplayName,
+  isDeviceOwnerCapable,
+  type APKInfo,
+  type DeviceSummary,
+  type GroupSummary,
+} from '../types/cloud';
 import { formatBytes } from '../api/client';
 
 interface OtaPushPanelProps {
   devices: DeviceSummary[];
+  groups: GroupSummary[];
   apks: APKInfo[];
   publicBaseUrl: string;
   httpsReady: boolean;
   preselectedApk: string;
+  preselectedTarget: string;
   submitting: boolean;
   onSubmit: (payload: {
     device_id: string;
@@ -22,21 +30,29 @@ interface OtaPushPanelProps {
 
 export function OtaPushPanel({
   devices,
+  groups,
   apks,
   publicBaseUrl,
   httpsReady,
   preselectedApk,
+  preselectedTarget,
   submitting,
   onSubmit,
   onGoToApks,
 }: OtaPushPanelProps) {
   const activeDevices = devices.filter((d) => !d.unenrolled_at);
-  const [targetDevice, setTargetDevice] = useState('all');
+  const [targetDevice, setTargetDevice] = useState(preselectedTarget || 'all');
   const [packageName, setPackageName] = useState('com.freekiosk');
   const [versionName, setVersionName] = useState('');
   const [sourceMode, setSourceMode] = useState<'stored' | 'url'>('stored');
   const [apkFilename, setApkFilename] = useState(apks[0]?.filename ?? '');
   const [downloadUrl, setDownloadUrl] = useState('');
+
+  useEffect(() => {
+    if (preselectedTarget) {
+      setTargetDevice(preselectedTarget);
+    }
+  }, [preselectedTarget]);
 
   useEffect(() => {
     if (preselectedApk) {
@@ -46,6 +62,21 @@ export function OtaPushPanel({
       setApkFilename(apks[0].filename);
     }
   }, [preselectedApk, apks, apkFilename]);
+
+  // Capability-aware check: silent OTA requires Device Owner
+  const matchedTargets =
+    targetDevice === 'all'
+      ? activeDevices
+      : targetDevice.startsWith('group:')
+        ? activeDevices.filter((d) => d.group_id === targetDevice.slice(6))
+        : activeDevices.filter((d) => d.device_id === targetDevice);
+
+  const nonDoTargets = matchedTargets.filter((d) => !isDeviceOwnerCapable(d));
+  const blockedSingleNonDo =
+    !targetDevice.startsWith('group:') &&
+    targetDevice !== 'all' &&
+    matchedTargets.length === 1 &&
+    nonDoTargets.length === 1;
 
   const previewUrl =
     sourceMode === 'url'
@@ -77,7 +108,7 @@ export function OtaPushPanel({
         <div>
           <h2 id="ota-heading">静默 OTA 安装包推送</h2>
           <p>
-            通过 Device Owner 静默安装 FreeKiosk 新版本或受管第三方应用，不弹出系统安装确认框。
+            通过 Device Owner 静默安装 FreeKiosk 新版本或受管第三方应用，支持全集群、按设备分组或单台设备推送。
           </p>
         </div>
       </div>
@@ -94,12 +125,28 @@ export function OtaPushPanel({
         </div>
       ) : null}
 
+      {blockedSingleNonDo ? (
+        <div className="inline-alert inline-alert--error" role="alert">
+          <TriangleAlert size={16} aria-hidden="true" />
+          <div>
+            <strong>所选设备未授予 Device Owner 权限</strong>：Android 仅允许 Device Owner 执行无感静默安装，已禁用此设备的 OTA 推送。请先通过零接触二维码或 <code>adb shell dpm set-device-owner com.freekiosk/.DeviceAdminReceiver</code> 授权。
+          </div>
+        </div>
+      ) : nonDoTargets.length > 0 && matchedTargets.length > 0 ? (
+        <div className="inline-alert inline-alert--warn" role="status">
+          <TriangleAlert size={16} aria-hidden="true" />
+          <div>
+            当前目标共 {matchedTargets.length} 台设备，其中 <strong>{nonDoTargets.length} 台</strong> 非 Device Owner（仅 {matchedTargets.length - nonDoTargets.length} 台支持静默安装，其余设备收到后将回报权限不足）。
+          </div>
+        </div>
+      ) : null}
+
       <form onSubmit={handleSubmit} className="stack-form">
         <div className="form-grid">
           <div className="field">
-            <label htmlFor="ota-target">目标设备</label>
+            <label htmlFor="ota-target">目标设备或分组</label>
             <span id="ota-target-hint" className="field__hint">
-              当前共有 {activeDevices.length} 台活跃已注册设备
+              已按实时 capabilities 标识各设备的 Device Owner 静默安装能力
             </span>
             <select
               id="ota-target"
@@ -109,14 +156,28 @@ export function OtaPushPanel({
               aria-invalid="false"
             >
               <option value="all">全部活跃设备 ({activeDevices.length} 台)</option>
-              {activeDevices.map((d) => (
-                <option key={d.device_id} value={d.device_id}>
-                  {[d.device_info?.manufacturer, d.device_info?.model]
-                    .filter(Boolean)
-                    .join(' ') || d.device_id.slice(0, 8)}{' '}
-                  ({d.online ? '在线' : '离线'})
-                </option>
-              ))}
+              {groups.length > 0 ? (
+                <optgroup label="按设备分组推送">
+                  {groups.map((g) => (
+                    <option key={g.id} value={`group:${g.id}`}>
+                      分组：{g.name} ({g.device_count} 台)
+                    </option>
+                  ))}
+                </optgroup>
+              ) : null}
+              {activeDevices.length > 0 ? (
+                <optgroup label="单台设备">
+                  {activeDevices.map((d) => {
+                    const isDo = isDeviceOwnerCapable(d);
+                    return (
+                      <option key={d.device_id} value={d.device_id}>
+                        {getDeviceDisplayName(d)} ({d.online ? '在线' : '离线'} ·{' '}
+                        {isDo ? 'Device Owner' : '无静默权限'})
+                      </option>
+                    );
+                  })}
+                </optgroup>
+              ) : null}
             </select>
           </div>
 
@@ -276,7 +337,8 @@ export function OtaPushPanel({
             className="btn btn--primary"
             disabled={
               submitting ||
-              activeDevices.length === 0 ||
+              matchedTargets.length === 0 ||
+              blockedSingleNonDo ||
               (sourceMode === 'stored' && !apkFilename)
             }
           >
@@ -284,7 +346,7 @@ export function OtaPushPanel({
             {submitting ? '正在入队推送...' : '推送静默更新'}
           </button>
           <span className="form-actions__note">
-            设备将在下次心跳（默认 60 秒内）拉取并执行静默安装。
+            设备将在下次心跳（默认 30 秒内）拉取并执行静默安装。
           </span>
         </div>
       </form>

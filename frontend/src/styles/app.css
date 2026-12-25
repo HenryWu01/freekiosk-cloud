@@ -1070,10 +1070,37 @@ select:disabled {
 .data-table--devices {
   --label-2: '在线与屏幕';
   --label-3: '版本与资源';
-  --label-4: '权限与配置';
+  --label-4: '权限与同步策略';
   --label-5: '电量与网络';
   --label-6: '待执行';
   --label-7: '操作';
+}
+
+.data-table--groups {
+  --label-2: '同步策略';
+  --label-3: '绑定模板';
+  --label-4: '在线 / 设备数';
+  --label-5: '操作';
+}
+
+.data-table--profiles {
+  --label-2: '版本';
+  --label-3: '绑定范围';
+  --label-4: '包含敏感凭据';
+  --label-5: '操作';
+}
+
+.data-table--channels {
+  --label-2: '类型';
+  --label-3: '目标配置';
+  --label-4: '状态';
+  --label-5: '操作';
+}
+
+.data-table--audit {
+  --label-2: '分类与动作';
+  --label-3: '操作者';
+  --label-4: '摘要与详情';
 }
 
 .data-table--apks {
@@ -1299,6 +1326,173 @@ select:disabled {
   flex-wrap: wrap;
   gap: 0.35rem;
   margin-top: 0.75rem;
+}
+
+.group-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: #0d8a5f;
+  background: #e7f7f1;
+  padding: 0.05rem 0.45rem;
+  border-radius: 4px;
+}
+
+.color-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.color-picker-row input[type='color'] {
+  width: 40px;
+  height: 36px;
+  padding: 2px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  cursor: pointer;
+}
+
+.color-picker-row input[type='text'] {
+  width: 110px;
+  font-family: var(--font-mono);
+}
+
+.checkbox-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.6rem 1.25rem;
+  margin-top: 0.75rem;
+}
+
+.inline-pair {
+  display: grid;
+  grid-template-columns: 1fr 112px;
+  gap: 0.5rem;
+}
+
+.qr-grid {
+  display: grid;
+  grid-template-columns: 1.25fr 0.75fr;
+  gap: 1.5rem;
+  align-items: start;
+}
+
+.qr-preview-box {
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: #f8fbff;
+  padding: 1.25rem;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.875rem;
+}
+
+.qr-image-frame {
+  background: #ffffff;
+  padding: 0.75rem;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+}
+
+.qr-image-frame img {
+  display: block;
+  width: min(260px, 100%);
+  height: auto;
+}
+
+.qr-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.35rem;
+  text-align: center;
+}
+
+.clickable-badge {
+  border: 0;
+  cursor: pointer;
+}
+
+.audit-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.audit-search {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex: 1;
+  min-width: 240px;
+}
+
+.audit-filters {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.audit-filters select {
+  width: auto;
+  min-width: 145px;
+}
+
+.spark-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.875rem;
+}
+
+.spark-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  padding: 0.75rem 0.85rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.spark-card__head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.spark-card__title {
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.spark-card__latest {
+  font-size: 0.9375rem;
+  color: var(--ink-primary);
+}
+
+.spark-svg {
+  width: 100%;
+  height: 68px;
+  display: block;
+}
+
+.spark-card__foot {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.72rem;
+  color: var(--ink-muted);
 }
 
 .mono-chip {
@@ -1728,7 +1922,10 @@ dialog::backdrop {
   .two-col-grid,
   .form-grid,
   .telemetry-grid,
-  .kv-list--inline {
+  .kv-list--inline,
+  .qr-grid,
+  .checkbox-grid,
+  .spark-grid {
     grid-template-columns: 1fr;
   }
 
