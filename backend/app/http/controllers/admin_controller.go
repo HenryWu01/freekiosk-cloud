@@ -1,0 +1,552 @@
+package controllers
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"go.laravel.com/web"
+	"gorm.io/gorm"
+
+	"freekiosk-cloud/app/models"
+	"freekiosk-cloud/app/services"
+)
+
+// Overview handles GET /admin/overview
+func Overview(r *web.Request) *web.Response {
+	svc := services.From(r)
+	baseURL := svc.ResolveBaseURL(r)
+
+	var devices []models.Device
+	svc.DB.Order("last_seen_at DESC, created_at DESC").Find(&devices)
+	deviceSummaries := make([]services.DeviceSummary, 0, len(devices))
+	for i := range devices {
+		deviceSummaries = append(deviceSummaries, svc.SanitizeDeviceForAdmin(&devices[i]))
+	}
+
+	var tokens []models.EnrollmentToken
+	svc.DB.Order("created_at DESC").Find(&tokens)
+	if tokens == nil {
+		tokens = make([]models.EnrollmentToken, 0)
+	}
+
+	apks, err := svc.ListAPKs()
+	if err != nil || apks == nil {
+		apks = make([]services.APKInfo, 0)
+	}
+
+	var updates []models.ApkUpdate
+	svc.DB.Order("created_at DESC").Limit(60).Find(&updates)
+
+	var commands []models.DeviceCommand
+	svc.DB.Order("created_at DESC").Limit(60).Find(&commands)
+
+	type historyItem struct {
+		ID           string  `json:"id"`
+		Kind         string  `json:"kind"`
+		DeviceID     string  `json:"device_id"`
+		Summary      string  `json:"summary"`
+		Detail       string  `json:"detail"`
+		Status       string  `json:"status"`
+		CreatedAt    string  `json:"created_at"`
+		CompletedAt  *string `json:"completed_at"`
+		ErrorMessage string  `json:"error_message"`
+		Result       any     `json:"result"`
+	}
+
+	history := make([]historyItem, 0, len(updates)+len(commands))
+	for _, u := range updates {
+		summary := u.PackageName
+		if u.VersionName != nil && *u.VersionName != "" {
+			summary = fmt.Sprintf("%s (%s)", u.PackageName, *u.VersionName)
+		}
+		detail := ""
+		if u.ApkFilename != nil && *u.ApkFilename != "" {
+			detail = *u.ApkFilename
+		} else if u.DownloadURL != nil {
+			detail = *u.DownloadURL
+		}
+		history = append(history, historyItem{
+			ID:           u.CommandID,
+			Kind:         "install_apk",
+			DeviceID:     u.DeviceID,
+			Summary:      summary,
+			Detail:       detail,
+			Status:       u.Status,
+			CreatedAt:    services.FormatTime(u.CreatedAt),
+			CompletedAt:  services.FormatTimePtr(u.CompletedAt),
+			ErrorMessage: u.ErrorMessage,
+			Result:       services.DecodeJSONAny(u.ResultJSON),
+		})
+	}
+	for _, c := range commands {
+		detail := c.ParamsJSON
+		if detail == "" {
+			detail = "{}"
+		}
+		history = append(history, historyItem{
+			ID:           c.ID,
+			Kind:         c.Type,
+			DeviceID:     c.DeviceID,
+			Summary:      c.Type,
+			Detail:       detail,
+			Status:       c.Status,
+			CreatedAt:    services.FormatTime(c.CreatedAt),
+			CompletedAt:  services.FormatTimePtr(c.CompletedAt),
+			ErrorMessage: c.ErrorMessage,
+			Result:       services.DecodeJSONAny(c.ResultJSON),
+		})
+	}
+	sort.Slice(history, func(i, j int) bool {
+		return history[i].CreatedAt > history[j].CreatedAt
+	})
+	if len(history) > 60 {
+		history = history[:60]
+	}
+
+	return jsonRes(http.StatusOK, map[string]any{
+		"organization_name": svc.OrgName,
+		"public_base_url":   baseURL,
+		"https_ready":       strings.HasPrefix(strings.ToLower(baseURL), "https://"),
+		"server_time":       services.FormatTime(time.Now().UTC()),
+		"devices":           deviceSummaries,
+		"tokens":            tokens,
+		"apks":              apks,
+		"history":           history,
+	})
+}
+
+// CreateToken handles POST /admin/tokens
+func CreateToken(r *web.Request) *web.Response {
+	svc := services.From(r)
+
+	var body struct {
+		Reusable     bool    `json:"reusable"`
+		TTLHours     float64 `json:"ttl_hours"`
+		NeverExpires bool    `json:"never_expires"`
+		Note         string  `json:"note"`
+	}
+	if err := decodeOptionalJSONBody(r, &body); err != nil {
+		var webErr *web.Error
+		if errors.As(err, &webErr) {
+			return jsonErr(webErr.Status, webErr.Message)
+		}
+		return jsonErr(http.StatusBadRequest, "Invalid JSON body")
+	}
+
+	ttlHours := body.TTLHours
+	if ttlHours <= 0 {
+		ttlHours = 24
+	}
+	note := strings.TrimSpace(body.Note)
+	if len(note) > 120 {
+		note = note[:120]
+	}
+
+	now := time.Now().UTC()
+	var expiresAt *time.Time
+	if !body.NeverExpires {
+		t := now.Add(time.Duration(ttlHours * float64(time.Hour)))
+		expiresAt = &t
+	}
+
+	rec := models.EnrollmentToken{
+		Token:     services.RandomHex(12),
+		Reusable:  body.Reusable,
+		Note:      note,
+		UsedCount: 0,
+		ExpiresAt: expiresAt,
+		CreatedAt: now,
+	}
+	if err := svc.DB.Create(&rec).Error; err != nil {
+		return jsonErr(http.StatusInternalServerError, "Failed to create enrollment token")
+	}
+	return jsonRes(http.StatusCreated, rec)
+}
+
+// DeleteToken handles DELETE /admin/tokens/{token}
+func DeleteToken(r *web.Request) *web.Response {
+	svc := services.From(r)
+	token := r.PathValue("token")
+	svc.DB.Delete(&models.EnrollmentToken{}, "token = ?", token)
+	return jsonRes(http.StatusOK, map[string]any{"status": "deleted"})
+}
+
+// ListDevices handles GET /admin/devices
+func ListDevices(r *web.Request) *web.Response {
+	svc := services.From(r)
+	var devices []models.Device
+	svc.DB.Order("last_seen_at DESC, created_at DESC").Find(&devices)
+	list := make([]services.DeviceSummary, 0, len(devices))
+	for i := range devices {
+		list = append(list, svc.SanitizeDeviceForAdmin(&devices[i]))
+	}
+	return jsonRes(http.StatusOK, map[string]any{"devices": list})
+}
+
+// GetDeviceConfig handles GET /admin/devices/{deviceId}/config
+func GetDeviceConfig(r *web.Request) *web.Response {
+	svc := services.From(r)
+	deviceID := r.PathValue("deviceId")
+
+	var dev models.Device
+	if err := svc.DB.First(&dev, "device_id = ?", deviceID).Error; err != nil {
+		return jsonErr(http.StatusNotFound, "Device not found")
+	}
+
+	return jsonRes(http.StatusOK, map[string]any{
+		"device_id":         dev.DeviceID,
+		"config_version":    dev.ConfigVersion,
+		"config_updated_at": dev.ConfigUpdatedAt,
+		"config":            services.DecodeJSONAny(dev.ConfigJSON),
+	})
+}
+
+// PushDeviceConfig handles POST /admin/devices/{deviceId}/config
+// Optional one-shot remote config push; normal heartbeats remain sync_action: "none".
+func PushDeviceConfig(r *web.Request) *web.Response {
+	svc := services.From(r)
+	deviceID := r.PathValue("deviceId")
+
+	var dev models.Device
+	if err := svc.DB.First(&dev, "device_id = ?", deviceID).Error; err != nil || dev.UnenrolledAt != nil {
+		return jsonErr(http.StatusNotFound, "Device not found")
+	}
+
+	var body struct {
+		Config map[string]any `json:"config"`
+	}
+	if err := decodeOptionalJSONBody(r, &body); err != nil {
+		var webErr *web.Error
+		if errors.As(err, &webErr) {
+			return jsonErr(webErr.Status, webErr.Message)
+		}
+		return jsonErr(http.StatusBadRequest, "Invalid JSON body")
+	}
+	if body.Config == nil {
+		return jsonErr(http.StatusBadRequest, "Missing config object")
+	}
+
+	dev.PendingConfigJSON = services.EncodeJSON(body.Config)
+	dev.PendingConfigVersion = dev.ConfigVersion + 1
+	dev.UpdatedAt = time.Now().UTC()
+	if err := svc.DB.Save(&dev).Error; err != nil {
+		return jsonErr(http.StatusInternalServerError, "Failed to queue config")
+	}
+
+	return jsonRes(http.StatusOK, map[string]any{
+		"status":         "queued",
+		"config_version": dev.PendingConfigVersion,
+	})
+}
+
+// ForceUnenrollDevice handles POST /admin/devices/{deviceId}/force-unenroll
+func ForceUnenrollDevice(r *web.Request) *web.Response {
+	svc := services.From(r)
+	deviceID := r.PathValue("deviceId")
+
+	var dev models.Device
+	if err := svc.DB.First(&dev, "device_id = ?", deviceID).Error; err != nil {
+		return jsonErr(http.StatusNotFound, "Device not found")
+	}
+
+	dev.ForceUnenroll = true
+	dev.UpdatedAt = time.Now().UTC()
+	if err := svc.DB.Save(&dev).Error; err != nil {
+		return jsonErr(http.StatusInternalServerError, "Failed to queue force unenroll")
+	}
+	return jsonRes(http.StatusOK, map[string]any{"status": "queued"})
+}
+
+// DeleteDevice handles DELETE /admin/devices/{deviceId}
+func DeleteDevice(r *web.Request) *web.Response {
+	svc := services.From(r)
+	deviceID := r.PathValue("deviceId")
+
+	_ = svc.DB.Transaction(func(tx *gorm.DB) error {
+		tx.Delete(&models.ApkUpdate{}, "device_id = ?", deviceID)
+		tx.Delete(&models.DeviceCommand{}, "device_id = ?", deviceID)
+		tx.Delete(&models.Device{}, "device_id = ?", deviceID)
+		return nil
+	})
+	_ = os.Remove(svc.ScreenshotPath(deviceID))
+	return jsonRes(http.StatusOK, map[string]any{"status": "deleted"})
+}
+
+// GetDeviceScreenshot handles GET /admin/devices/{deviceId}/screenshot
+func GetDeviceScreenshot(r *web.Request) *web.Response {
+	svc := services.From(r)
+	deviceID := r.PathValue("deviceId")
+	filePath := svc.ScreenshotPath(deviceID)
+	if _, err := os.Stat(filePath); err != nil {
+		return jsonErr(http.StatusNotFound, "No screenshot captured yet")
+	}
+	return web.File(filePath).
+		WithHeader("Content-Type", "image/png").
+		WithHeader("Cache-Control", "no-store")
+}
+
+// ListAPKs handles GET /admin/apks
+func ListAPKs(r *web.Request) *web.Response {
+	svc := services.From(r)
+	apks, err := svc.ListAPKs()
+	if err != nil {
+		return jsonErr(http.StatusInternalServerError, "Failed to list APKs")
+	}
+	return jsonRes(http.StatusOK, map[string]any{"apks": apks})
+}
+
+// UploadAPK handles PUT /admin/apks/{filename} (raw binary or multipart upload).
+func UploadAPK(r *web.Request) *web.Response {
+	svc := services.From(r)
+	filename := filepath.Base(strings.TrimSpace(r.PathValue("filename")))
+	if !services.IsValidAPKFilename(filename) {
+		return jsonErr(http.StatusBadRequest, "Filename must match [a-zA-Z0-9._-]+.apk")
+	}
+
+	var data []byte
+	contentType := strings.ToLower(r.Header.Get("Content-Type"))
+	if strings.Contains(contentType, "multipart/form-data") {
+		var form struct {
+			File *web.Upload `json:"file"`
+		}
+		if err := r.BindInto(&form); err != nil || form.File == nil {
+			return jsonErr(http.StatusBadRequest, "Invalid multipart APK upload")
+		}
+		f, err := form.File.Open()
+		if err != nil {
+			return jsonErr(http.StatusInternalServerError, "Failed to read uploaded APK")
+		}
+		defer f.Close()
+		buf, err := io.ReadAll(io.LimitReader(f, services.MaxUploadBytes+1))
+		if err != nil {
+			return jsonErr(http.StatusInternalServerError, "Failed to read uploaded APK")
+		}
+		data = buf
+	} else {
+		buf, err := io.ReadAll(io.LimitReader(r.Body, services.MaxUploadBytes+1))
+		if err != nil {
+			return jsonErr(http.StatusBadRequest, "Failed to read APK body")
+		}
+		data = buf
+	}
+
+	if len(data) > services.MaxUploadBytes {
+		return jsonErr(http.StatusRequestEntityTooLarge, "APK exceeds 250 MiB limit")
+	}
+
+	info, err := svc.SaveAPK(filename, data)
+	if err != nil {
+		return jsonErr(http.StatusBadRequest, err.Error())
+	}
+
+	return jsonRes(http.StatusCreated, map[string]any{
+		"filename":   info.Filename,
+		"size_bytes": info.SizeBytes,
+		"sha256":     info.SHA256,
+	})
+}
+
+// DeleteAPK handles DELETE /admin/apks/{filename}
+func DeleteAPK(r *web.Request) *web.Response {
+	svc := services.From(r)
+	filePath, err := svc.APKPath(r.PathValue("filename"))
+	if err != nil {
+		return jsonErr(http.StatusBadRequest, "Invalid APK filename")
+	}
+	_ = os.Remove(filePath)
+	return jsonRes(http.StatusOK, map[string]any{"status": "deleted"})
+}
+
+// QueueUpdates handles POST /admin/updates
+func QueueUpdates(r *web.Request) *web.Response {
+	svc := services.From(r)
+
+	var body struct {
+		DeviceID    string `json:"device_id"`
+		PackageName string `json:"package_name"`
+		VersionName string `json:"version_name"`
+		ApkFilename string `json:"apk_filename"`
+		DownloadURL string `json:"download_url"`
+	}
+	if err := decodeOptionalJSONBody(r, &body); err != nil {
+		var webErr *web.Error
+		if errors.As(err, &webErr) {
+			return jsonErr(webErr.Status, webErr.Message)
+		}
+		return jsonErr(http.StatusBadRequest, "Invalid JSON body")
+	}
+
+	pkg := strings.TrimSpace(body.PackageName)
+	if !services.IsValidPackageName(pkg) {
+		return jsonErr(http.StatusBadRequest, "Valid package_name is required (e.g. com.freekiosk)")
+	}
+
+	apkFilename := ""
+	if trimmed := strings.TrimSpace(body.ApkFilename); trimmed != "" {
+		apkFilename = filepath.Base(trimmed)
+	}
+	externalURL := strings.TrimSpace(body.DownloadURL)
+
+	if apkFilename == "" && externalURL == "" {
+		return jsonErr(http.StatusBadRequest, "Provide either apk_filename or download_url")
+	}
+	if apkFilename != "" {
+		apkPath, err := svc.APKPath(apkFilename)
+		if err != nil {
+			return jsonErr(http.StatusNotFound, fmt.Sprintf("APK not found in data/apks: %s", apkFilename))
+		}
+		if _, err := os.Stat(apkPath); err != nil {
+			return jsonErr(http.StatusNotFound, fmt.Sprintf("APK not found in data/apks: %s", apkFilename))
+		}
+	}
+	if externalURL != "" && !strings.HasPrefix(strings.ToLower(externalURL), "https://") {
+		return jsonErr(http.StatusBadRequest, "download_url must use https:// (enforced by FreeKiosk ManagedAppInstaller)")
+	}
+
+	target := body.DeviceID
+	if target == "" {
+		target = "all"
+	}
+	targetIDs := svc.ResolveTargetDeviceIDs(target)
+	if len(targetIDs) == 0 {
+		return jsonErr(http.StatusNotFound, "No active matching device(s) found")
+	}
+
+	baseURL := svc.ResolveBaseURL(r)
+	previewURL := externalURL
+	if previewURL == "" {
+		previewURL = fmt.Sprintf("%s/api/v1/apks/%s", baseURL, url.PathEscape(apkFilename))
+	}
+
+	now := time.Now().UTC()
+	var versionPtr *string
+	if v := strings.TrimSpace(body.VersionName); v != "" {
+		versionPtr = &v
+	}
+	var apkPtr *string
+	if apkFilename != "" {
+		apkPtr = &apkFilename
+	}
+	var urlPtr *string
+	if externalURL != "" {
+		urlPtr = &externalURL
+	}
+
+	created := make([]models.ApkUpdate, 0, len(targetIDs))
+	err := svc.DB.Transaction(func(tx *gorm.DB) error {
+		for _, devID := range targetIDs {
+			rec := models.ApkUpdate{
+				CommandID:   uuid.NewString(),
+				DeviceID:    devID,
+				PackageName: pkg,
+				VersionName: versionPtr,
+				ApkFilename: apkPtr,
+				DownloadURL: urlPtr,
+				Status:      "pending",
+				CreatedAt:   now,
+			}
+			if err := tx.Create(&rec).Error; err != nil {
+				return err
+			}
+			created = append(created, rec)
+		}
+		return nil
+	})
+	if err != nil {
+		return jsonErr(http.StatusInternalServerError, "Failed to queue OTA updates")
+	}
+
+	var warning any
+	if !strings.HasPrefix(strings.ToLower(previewURL), "https://") {
+		warning = "Resolved download_url is HTTP; FreeKiosk ManagedAppInstaller requires HTTPS. Set PUBLIC_BASE_URL=https://... or put this server behind Caddy/Nginx/Cloudflare Tunnel."
+	}
+
+	return jsonRes(http.StatusCreated, map[string]any{
+		"queued":               len(created),
+		"download_url_preview": previewURL,
+		"warning":              warning,
+		"updates":              created,
+	})
+}
+
+// QueueCommands handles POST /admin/commands
+func QueueCommands(r *web.Request) *web.Response {
+	svc := services.From(r)
+
+	var body struct {
+		DeviceID   string         `json:"device_id"`
+		Type       string         `json:"type"`
+		Params     map[string]any `json:"params"`
+		TTLSeconds int            `json:"ttl_seconds"`
+	}
+	if err := decodeOptionalJSONBody(r, &body); err != nil {
+		var webErr *web.Error
+		if errors.As(err, &webErr) {
+			return jsonErr(webErr.Status, webErr.Message)
+		}
+		return jsonErr(http.StatusBadRequest, "Invalid JSON body")
+	}
+
+	cmdType := strings.TrimSpace(body.Type)
+	if !services.AllowedCommands[cmdType] {
+		return jsonErr(http.StatusBadRequest, fmt.Sprintf("Unsupported command type: %s", cmdType))
+	}
+
+	target := body.DeviceID
+	if target == "" {
+		target = "all"
+	}
+	targetIDs := svc.ResolveTargetDeviceIDs(target)
+	if len(targetIDs) == 0 {
+		return jsonErr(http.StatusNotFound, "No active matching device(s) found")
+	}
+
+	ttlSeconds := body.TTLSeconds
+	if ttlSeconds <= 0 {
+		ttlSeconds = 3600
+	}
+	now := time.Now().UTC()
+	expiresAt := now.Add(time.Duration(ttlSeconds) * time.Second)
+	params := body.Params
+	if params == nil {
+		params = map[string]any{}
+	}
+	paramsJSON := services.EncodeJSON(params)
+
+	created := make([]models.DeviceCommand, 0, len(targetIDs))
+	err := svc.DB.Transaction(func(tx *gorm.DB) error {
+		for _, devID := range targetIDs {
+			rec := models.DeviceCommand{
+				ID:         uuid.NewString(),
+				DeviceID:   devID,
+				Type:       cmdType,
+				ParamsJSON: paramsJSON,
+				Status:     "pending",
+				CreatedAt:  now,
+				ExpiresAt:  &expiresAt,
+			}
+			if err := tx.Create(&rec).Error; err != nil {
+				return err
+			}
+			created = append(created, rec)
+		}
+		return nil
+	})
+	if err != nil {
+		return jsonErr(http.StatusInternalServerError, "Failed to queue commands")
+	}
+
+	return jsonRes(http.StatusCreated, map[string]any{
+		"queued":   len(created),
+		"commands": created,
+	})
+}

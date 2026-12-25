@@ -1,0 +1,824 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  History,
+  KeyRound,
+  LayoutGrid,
+  LogOut,
+  Package,
+  RefreshCw,
+  Rocket,
+  ShieldCheck,
+  Terminal,
+  TriangleAlert,
+} from 'lucide-react';
+import { ApiError, CloudApiClient, formatClock } from './api/client';
+import { ApkLibraryPanel } from './components/ApkLibraryPanel';
+import { CommandsPanel } from './components/CommandsPanel';
+import { DevicesTable } from './components/DevicesTable';
+import { HistoryTable } from './components/HistoryTable';
+import { ModalDialog } from './components/ModalDialog';
+import { OtaPushPanel } from './components/OtaPushPanel';
+import { SignInView } from './components/SignInView';
+import { ToastRegion } from './components/ToastRegion';
+import { TokensAdbPanel } from './components/TokensAdbPanel';
+import type {
+  DeviceConfigResponse,
+  DeviceSummary,
+  EnrollmentToken,
+  NavSection,
+  OverviewResponse,
+  ToastMessage,
+  ToastTone,
+} from './types/cloud';
+import { attachFormAriaSync } from './utils/formAriaSync';
+
+const STORAGE_TOKEN_KEY = 'freekiosk_cloud_admin_token';
+const STORAGE_BASE_URL_KEY = 'freekiosk_cloud_api_base';
+
+const NAV_ITEMS: Array<{
+  id: NavSection;
+  label: string;
+  icon: typeof LayoutGrid;
+}> = [
+  { id: 'overview', label: '概览与设备', icon: LayoutGrid },
+  { id: 'ota', label: '静默 OTA 推送', icon: Rocket },
+  { id: 'apks', label: 'APK 安装包库', icon: Package },
+  { id: 'tokens', label: '注册令牌与 ADB', icon: KeyRound },
+  { id: 'commands', label: '远程指令', icon: Terminal },
+  { id: 'history', label: '执行记录', icon: History },
+];
+
+export function App() {
+  const [adminToken, setAdminToken] = useState<string>(
+    () => sessionStorage.getItem(STORAGE_TOKEN_KEY) || '',
+  );
+  const [apiBaseUrl, setApiBaseUrl] = useState<string>(
+    () => localStorage.getItem(STORAGE_BASE_URL_KEY) || '',
+  );
+  const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  const [authLoading, setAuthLoading] = useState<boolean>(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState<boolean>(false);
+
+  const [section, setSection] = useState<NavSection>('overview');
+  const [preselectedApk, setPreselectedApk] = useState<string>('');
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  // Modal states
+  const [configModalDevice, setConfigModalDevice] = useState<DeviceSummary | null>(null);
+  const [configData, setConfigData] = useState<DeviceConfigResponse | null>(null);
+  const [configLoading, setConfigLoading] = useState<boolean>(false);
+  const [configEditorText, setConfigEditorText] = useState<string>('');
+  const [showPushConfigEditor, setShowPushConfigEditor] = useState<boolean>(false);
+
+  const [screenshotModalDevice, setScreenshotModalDevice] = useState<DeviceSummary | null>(null);
+  const [screenshotUrl, setScreenshotUrl] = useState<string | null>(null);
+  const [screenshotLoading, setScreenshotLoading] = useState<boolean>(false);
+
+  const [confirmState, setConfirmState] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    danger?: boolean;
+    onConfirm: () => Promise<void>;
+  } | null>(null);
+
+  const client = useMemo(
+    () => (adminToken ? new CloudApiClient(apiBaseUrl, adminToken) : null),
+    [apiBaseUrl, adminToken],
+  );
+
+  // Wire ARIA :user-invalid sync once at app root
+  useEffect(() => attachFormAriaSync(), []);
+
+  const pushToast = useCallback((text: string, tone: ToastTone = 'info') => {
+    // Do not display background toasts while a modal dialog is open
+    if (document.querySelector('dialog:modal')) {
+      return;
+    }
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setToasts((prev) => [...prev.slice(-3), { id, text, tone }]);
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const loadOverview = useCallback(
+    async (c: CloudApiClient, opts?: { silent?: boolean }) => {
+      if (!opts?.silent) setRefreshing(true);
+      try {
+        const data = await c.getOverview();
+        setOverview(data);
+        setAuthError(null);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          sessionStorage.removeItem(STORAGE_TOKEN_KEY);
+          setAdminToken('');
+          setOverview(null);
+          setAuthError('管理员令牌无效或已变更，请重新输入。');
+        } else if (!opts?.silent) {
+          pushToast(
+            err instanceof Error ? err.message : '无法获取后端状态，请检查服务是否在线。',
+            'error',
+          );
+        }
+      } finally {
+        if (!opts?.silent) setRefreshing(false);
+      }
+    },
+    [pushToast],
+  );
+
+  // Initial load & 5-second background refresh while signed in
+  useEffect(() => {
+    if (!client) return;
+    let active = true;
+    setAuthLoading(true);
+    void loadOverview(client).finally(() => {
+      if (active) setAuthLoading(false);
+    });
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadOverview(client, { silent: true });
+      }
+    }, 5000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [client, loadOverview]);
+
+  // Revoke object URL when screenshot modal closes
+  useEffect(() => {
+    return () => {
+      if (screenshotUrl) URL.revokeObjectURL(screenshotUrl);
+    };
+  }, [screenshotUrl]);
+
+  const handleConnect = async (baseUrl: string, token: string) => {
+    setAuthLoading(true);
+    setAuthError(null);
+    const probe = new CloudApiClient(baseUrl, token);
+    try {
+      const data = await probe.getOverview();
+      sessionStorage.setItem(STORAGE_TOKEN_KEY, token);
+      if (baseUrl) localStorage.setItem(STORAGE_BASE_URL_KEY, baseUrl);
+      else localStorage.removeItem(STORAGE_BASE_URL_KEY);
+      setApiBaseUrl(baseUrl);
+      setAdminToken(token);
+      setOverview(data);
+    } catch (err) {
+      setAuthError(
+        err instanceof Error ? err.message : '连接后端失败，请确认 Go 服务已启动。',
+      );
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleSignOut = () => {
+    sessionStorage.removeItem(STORAGE_TOKEN_KEY);
+    setAdminToken('');
+    setOverview(null);
+    setAuthError(null);
+  };
+
+  const handleCopy = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      pushToast(`已复制${label}`, 'success');
+    } catch {
+      pushToast(`复制${label}失败，请手动选中复制`, 'warning');
+    }
+  };
+
+  const handleInspectConfig = async (device: DeviceSummary) => {
+    if (!client) return;
+    setConfigModalDevice(device);
+    setConfigData(null);
+    setShowPushConfigEditor(false);
+    setConfigLoading(true);
+    try {
+      const res = await client.getDeviceConfig(device.device_id);
+      setConfigData(res);
+      setConfigEditorText(
+        JSON.stringify(res.config ?? {}, null, 2),
+      );
+    } catch (err) {
+      setConfigModalDevice(null);
+      pushToast(err instanceof Error ? err.message : '获取配置失败', 'error');
+    } finally {
+      setConfigLoading(false);
+    }
+  };
+
+  const handlePushOneShotConfig = async () => {
+    if (!client || !configModalDevice) return;
+    let parsed: Record<string, unknown>;
+    try {
+      const val = JSON.parse(configEditorText);
+      if (!val || typeof val !== 'object' || Array.isArray(val)) {
+        throw new Error('配置必须是一个 JSON 对象');
+      }
+      parsed = val as Record<string, unknown>;
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'JSON 格式有误', 'error');
+      return;
+    }
+
+    setBusyAction('push-config');
+    try {
+      const res = await client.pushDeviceConfig(configModalDevice.device_id, parsed);
+      setConfigModalDevice(null);
+      pushToast(
+        `已排队单次配置下发（v${res.config_version}），应用完成后自动恢复 sync_action="none"`,
+        'success',
+      );
+      await loadOverview(client, { silent: true });
+    } catch (err) {
+      setConfigModalDevice(null);
+      pushToast(err instanceof Error ? err.message : '下发配置失败', 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleViewScreenshot = async (device: DeviceSummary) => {
+    if (!client) return;
+    if (screenshotUrl) URL.revokeObjectURL(screenshotUrl);
+    setScreenshotUrl(null);
+    setScreenshotModalDevice(device);
+    setScreenshotLoading(true);
+    try {
+      const blobUrl = await client.fetchScreenshotBlobUrl(device.device_id);
+      setScreenshotUrl(blobUrl);
+    } catch (err) {
+      setScreenshotModalDevice(null);
+      pushToast(err instanceof Error ? err.message : '获取截图失败', 'error');
+    } finally {
+      setScreenshotLoading(false);
+    }
+  };
+
+  const handleRequestScreenshot = async (device: DeviceSummary) => {
+    if (!client) return;
+    try {
+      await client.queueCommand({
+        device_id: device.device_id,
+        type: 'screenshot',
+        params: {},
+      });
+      pushToast('已下发截屏指令，设备下次心跳后将自动回传画面', 'success');
+      await loadOverview(client, { silent: true });
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : '截屏指令下发失败', 'error');
+    }
+  };
+
+  const handleForceUnenroll = (device: DeviceSummary) => {
+    if (!client) return;
+    setConfirmState({
+      title: '确认强制解绑设备',
+      message: `设备 ${device.device_info?.model || device.device_id.slice(0, 8)} 将在下次心跳时收到 force_unenroll 通知并清除云端绑定凭证。`,
+      confirmLabel: '确认强制解绑',
+      danger: true,
+      onConfirm: async () => {
+        await client.forceUnenrollDevice(device.device_id);
+        setConfirmState(null);
+        pushToast('已排队强制解绑指令', 'warning');
+        await loadOverview(client, { silent: true });
+      },
+    });
+  };
+
+  const handleDeleteDevice = (device: DeviceSummary) => {
+    if (!client) return;
+    setConfirmState({
+      title: '删除设备记录',
+      message: `将从本地 SQLite 数据库移除设备 ${device.device_info?.model || device.device_id.slice(0, 8)} 及其关联截图与历史记录，此操作不可恢复。`,
+      confirmLabel: '永久删除',
+      danger: true,
+      onConfirm: async () => {
+        await client.deleteDevice(device.device_id);
+        setConfirmState(null);
+        pushToast('已删除设备记录', 'success');
+        await loadOverview(client, { silent: true });
+      },
+    });
+  };
+
+  const handleUploadApk = async (file: File) => {
+    if (!client) return;
+    setBusyAction('upload-apk');
+    try {
+      const info = await client.uploadApk(file);
+      pushToast(`已上传安装包 ${info.filename}`, 'success');
+      await loadOverview(client, { silent: true });
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'APK 上传失败', 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDeleteApk = async (filename: string) => {
+    if (!client) return;
+    setConfirmState({
+      title: '删除安装包',
+      message: `确定从本地安装包库删除 ${filename} 吗？尚未完成下载的设备将无法继续拉取此文件。`,
+      confirmLabel: '删除安装包',
+      danger: true,
+      onConfirm: async () => {
+        await client.deleteApk(filename);
+        setConfirmState(null);
+        pushToast(`已删除 ${filename}`, 'success');
+        await loadOverview(client, { silent: true });
+      },
+    });
+  };
+
+  const handleQueueUpdate = async (payload: {
+    device_id: string;
+    package_name: string;
+    version_name?: string;
+    apk_filename?: string;
+    download_url?: string;
+  }) => {
+    if (!client) return;
+    setBusyAction('queue-ota');
+    try {
+      const res = await client.queueUpdate(payload);
+      if (res.warning) {
+        pushToast(`已入队 ${res.queued} 台设备（注意：当前地址为 HTTP，客户端需 HTTPS 才能安装）`, 'warning');
+      } else {
+        pushToast(`已向 ${res.queued} 台设备推送静默更新任务`, 'success');
+      }
+      await loadOverview(client, { silent: true });
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : '推送更新失败', 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleCreateToken = async (payload: {
+    reusable: boolean;
+    ttl_hours?: number;
+    never_expires?: boolean;
+    note?: string;
+  }): Promise<EnrollmentToken | null> => {
+    if (!client) return null;
+    setBusyAction('create-token');
+    try {
+      const rec = await client.createToken(payload);
+      pushToast('已生成新的设备注册令牌', 'success');
+      await loadOverview(client, { silent: true });
+      return rec;
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : '生成令牌失败', 'error');
+      return null;
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDeleteToken = async (token: string) => {
+    if (!client) return;
+    try {
+      await client.deleteToken(token);
+      pushToast('已撤销注册令牌', 'success');
+      await loadOverview(client, { silent: true });
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : '撤销令牌失败', 'error');
+    }
+  };
+
+  const handleSendCommand = async (payload: {
+    device_id: string;
+    type: string;
+    params: Record<string, unknown>;
+  }) => {
+    if (!client) return;
+    setBusyAction('send-cmd');
+    try {
+      const res = await client.queueCommand(payload);
+      pushToast(`已向 ${res.queued} 台设备下发 ${payload.type} 指令`, 'success');
+      await loadOverview(client, { silent: true });
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : '指令下发失败', 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  if (!adminToken || (!overview && !authLoading)) {
+    return (
+      <>
+        <SignInView
+          initialBaseUrl={apiBaseUrl}
+          loading={authLoading}
+          error={authError}
+          onConnect={handleConnect}
+        />
+        <ToastRegion toasts={toasts} onDismiss={dismissToast} />
+      </>
+    );
+  }
+
+  const devices = overview?.devices ?? [];
+  const activeDevices = devices.filter((d) => !d.unenrolled_at);
+  const onlineCount = activeDevices.filter((d) => d.online).length;
+  const pendingTotal = activeDevices.reduce((sum, d) => sum + d.pending_commands, 0);
+  const apks = overview?.apks ?? [];
+  const tokens = overview?.tokens ?? [];
+  const history = overview?.history ?? [];
+  const publicBaseUrl = overview?.public_base_url || window.location.origin;
+  const httpsReady = Boolean(overview?.https_ready);
+
+  return (
+    <div className="app-frame">
+      <aside className="sidebar" aria-label="主导航">
+        <div className="sidebar__brand">
+          <span className="brand-mark" aria-hidden="true">
+            FK
+          </span>
+          <div>
+            <div className="sidebar__org">{overview?.organization_name || 'FreeKiosk Cloud'}</div>
+            <div className="sidebar__stack">Go · GORM · Laravel Go</div>
+          </div>
+        </div>
+
+        <nav className="sidebar__nav">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const isCurrent = section === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                className={isCurrent ? 'nav-item is-current' : 'nav-item'}
+                aria-current={isCurrent ? 'page' : undefined}
+                onClick={() => setSection(item.id)}
+              >
+                <Icon size={17} aria-hidden="true" />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="sidebar__footer">
+          <div className="sidebar__endpoint">
+            <span className="sidebar__endpoint-label">公网 / 代理地址</span>
+            <code className="sidebar__endpoint-url" title={publicBaseUrl}>
+              {publicBaseUrl}
+            </code>
+          </div>
+          <button type="button" className="btn btn--ghost btn--block" onClick={handleSignOut}>
+            <LogOut size={15} aria-hidden="true" />
+            退出登录
+          </button>
+        </div>
+      </aside>
+
+      <div className="workspace">
+        <header className="topbar">
+          <div className="topbar__title-group">
+            <h1 className="topbar__title">
+              {NAV_ITEMS.find((n) => n.id === section)?.label}
+            </h1>
+            <span className="topbar__time tabular">
+              同步于 {formatClock(overview?.server_time)}
+            </span>
+          </div>
+
+          <div className="topbar__actions">
+            {httpsReady ? (
+              <span className="status-badge status-badge--online">
+                <ShieldCheck size={14} aria-hidden="true" />
+                HTTPS 就绪
+              </span>
+            ) : (
+              <span className="status-badge status-badge--warn">
+                <TriangleAlert size={14} aria-hidden="true" />
+                HTTP 模式（OTA 需 HTTPS）
+              </span>
+            )}
+            <button
+              type="button"
+              className="btn btn--secondary btn--sm"
+              onClick={() => client && void loadOverview(client)}
+              disabled={refreshing}
+            >
+              <RefreshCw
+                size={14}
+                className={refreshing ? 'is-spinning' : undefined}
+                aria-hidden="true"
+              />
+              刷新
+            </button>
+          </div>
+        </header>
+
+        <section className="ledger-strip" aria-label="集群运行概览">
+          <div className="ledger-cell">
+            <span className="ledger-cell__label">在线设备</span>
+            <strong className="ledger-cell__value tabular">
+              {onlineCount} <span className="ledger-cell__sub">/ {activeDevices.length} 台</span>
+            </strong>
+          </div>
+          <div className="ledger-cell">
+            <span className="ledger-cell__label">安装包库存</span>
+            <strong className="ledger-cell__value tabular">
+              {apks.length} <span className="ledger-cell__sub">个 APK</span>
+            </strong>
+          </div>
+          <div className="ledger-cell">
+            <span className="ledger-cell__label">待拉取任务</span>
+            <strong className="ledger-cell__value tabular">
+              {pendingTotal} <span className="ledger-cell__sub">项</span>
+            </strong>
+          </div>
+          <div className="ledger-cell ledger-cell--accent">
+            <span className="ledger-cell__label">ADB / 本地配置策略</span>
+            <strong className="ledger-cell__value">
+              <code>sync_action: &quot;none&quot;</code>
+              <span className="ledger-cell__sub"> 默认不覆盖本机设置</span>
+            </strong>
+          </div>
+        </section>
+
+        <main className="workspace__main">
+          {section === 'overview' ? (
+            <div className="section-stack">
+              <section className="panel-card" aria-labelledby="devices-heading">
+                <div className="panel-card__head">
+                  <div>
+                    <h2 id="devices-heading">已注册平板设备 ({devices.length})</h2>
+                    <p>每 5 秒自动同步设备心跳、电量、网络与配置版本状态。</p>
+                  </div>
+                  <div className="panel-card__actions">
+                    <button
+                      type="button"
+                      className="btn btn--secondary btn--sm"
+                      onClick={() => setSection('tokens')}
+                    >
+                      新增设备令牌
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--primary btn--sm"
+                      onClick={() => setSection('ota')}
+                    >
+                      推送静默更新
+                    </button>
+                  </div>
+                </div>
+                <DevicesTable
+                  devices={devices}
+                  onInspectConfig={handleInspectConfig}
+                  onViewScreenshot={handleViewScreenshot}
+                  onRequestScreenshot={handleRequestScreenshot}
+                  onForceUnenroll={handleForceUnenroll}
+                  onDeleteDevice={handleDeleteDevice}
+                  onGoToTokens={() => setSection('tokens')}
+                />
+              </section>
+
+              <section className="panel-card" aria-labelledby="recent-history-heading">
+                <div className="panel-card__head">
+                  <div>
+                    <h2 id="recent-history-heading">最近执行记录</h2>
+                    <p>展示最近 10 条静默安装与远程指令状态。</p>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn--ghost btn--sm"
+                    onClick={() => setSection('history')}
+                  >
+                    查看全部记录
+                  </button>
+                </div>
+                <HistoryTable items={history} devices={devices} compact />
+              </section>
+            </div>
+          ) : null}
+
+          {section === 'ota' ? (
+            <OtaPushPanel
+              devices={devices}
+              apks={apks}
+              publicBaseUrl={publicBaseUrl}
+              httpsReady={httpsReady}
+              preselectedApk={preselectedApk}
+              submitting={busyAction === 'queue-ota'}
+              onSubmit={handleQueueUpdate}
+              onGoToApks={() => setSection('apks')}
+            />
+          ) : null}
+
+          {section === 'apks' ? (
+            <ApkLibraryPanel
+              apks={apks}
+              uploading={busyAction === 'upload-apk'}
+              onUpload={handleUploadApk}
+              onDelete={handleDeleteApk}
+              onUseForOta={(filename) => {
+                setPreselectedApk(filename);
+                setSection('ota');
+              }}
+              onCopy={handleCopy}
+            />
+          ) : null}
+
+          {section === 'tokens' ? (
+            <TokensAdbPanel
+              tokens={tokens}
+              publicBaseUrl={publicBaseUrl}
+              creating={busyAction === 'create-token'}
+              onCreateToken={handleCreateToken}
+              onDeleteToken={handleDeleteToken}
+              onCopy={handleCopy}
+            />
+          ) : null}
+
+          {section === 'commands' ? (
+            <CommandsPanel
+              devices={devices}
+              submitting={busyAction === 'send-cmd'}
+              onSendCommand={handleSendCommand}
+            />
+          ) : null}
+
+          {section === 'history' ? (
+            <section className="panel-card" aria-labelledby="all-history-heading">
+              <div className="panel-card__head">
+                <div>
+                  <h2 id="all-history-heading">全部执行记录</h2>
+                  <p>包含静默 APK 安装与所有远程运维指令的回执详情。</p>
+                </div>
+              </div>
+              <HistoryTable items={history} devices={devices} />
+            </section>
+          ) : null}
+        </main>
+      </div>
+
+      {/* Device Config Inspection & Optional One-Shot Push Modal */}
+      <ModalDialog
+        open={Boolean(configModalDevice)}
+        wide
+        title={
+          configModalDevice
+            ? `设备配置快照 · ${configModalDevice.device_info?.model || configModalDevice.device_id.slice(0, 8)}`
+            : '设备配置快照'
+        }
+        subtitle="默认只读展示平板通过心跳上报的本机/ADB 配置；如需临时云端覆盖，可切换单次推送模式。"
+        onClose={() => setConfigModalDevice(null)}
+        footer={
+          <div className="modal-footer-row">
+            <button
+              type="button"
+              className="btn btn--secondary"
+              onClick={() => setShowPushConfigEditor((v) => !v)}
+              disabled={configLoading || Boolean(configModalDevice?.unenrolled_at)}
+            >
+              {showPushConfigEditor ? '返回只读快照' : '单次远程下发配置（可选）'}
+            </button>
+            <div className="modal-footer-right">
+              {showPushConfigEditor ? (
+                <button
+                  type="button"
+                  className="btn btn--primary"
+                  disabled={busyAction === 'push-config'}
+                  onClick={handlePushOneShotConfig}
+                >
+                  {busyAction === 'push-config' ? '正在排队...' : '确认单次推送'}
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="btn btn--ghost"
+                onClick={() => setConfigModalDevice(null)}
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        }
+      >
+        {configLoading ? (
+          <p className="cell-sub">正在读取设备配置快照...</p>
+        ) : showPushConfigEditor ? (
+          <div className="field">
+            <label htmlFor="oneshot-config-json">单次覆盖配置 JSON</label>
+            <span id="oneshot-config-hint" className="field__hint">
+              仅在下次心跳下发一次（sync_action: &quot;apply&quot;），设备确认版本后自动恢复 sync_action: &quot;none&quot;。
+            </span>
+            <textarea
+              id="oneshot-config-json"
+              rows={14}
+              className="code-textarea"
+              value={configEditorText}
+              onChange={(e) => setConfigEditorText(e.target.value)}
+              aria-describedby="oneshot-config-hint"
+            />
+          </div>
+        ) : (
+          <div className="section-stack">
+            <div className="meta-bar">
+              <span>配置版本：v{configData?.config_version ?? 0}</span>
+              <span>上报时间：{formatClock(configData?.config_updated_at)}</span>
+            </div>
+            <pre className="code-block code-block--tall">
+              <code>
+                {configData?.config
+                  ? JSON.stringify(configData.config, null, 2)
+                  : '设备尚未在心跳中上报配置内容。'}
+              </code>
+            </pre>
+          </div>
+        )}
+      </ModalDialog>
+
+      {/* Device Screenshot Preview Modal */}
+      <ModalDialog
+        open={Boolean(screenshotModalDevice)}
+        wide
+        title={
+          screenshotModalDevice
+            ? `远程截屏 · ${screenshotModalDevice.device_info?.model || screenshotModalDevice.device_id.slice(0, 8)}`
+            : '远程截屏'
+        }
+        onClose={() => setScreenshotModalDevice(null)}
+        footer={
+          <div className="modal-footer-row">
+            <button
+              type="button"
+              className="btn btn--secondary"
+              disabled={!screenshotModalDevice || Boolean(screenshotModalDevice.unenrolled_at)}
+              onClick={async () => {
+                if (!screenshotModalDevice) return;
+                const dev = screenshotModalDevice;
+                setScreenshotModalDevice(null);
+                await handleRequestScreenshot(dev);
+              }}
+            >
+              重新请求截屏
+            </button>
+            <button
+              type="button"
+              className="btn btn--primary"
+              onClick={() => setScreenshotModalDevice(null)}
+            >
+              关闭
+            </button>
+          </div>
+        }
+      >
+        {screenshotLoading ? (
+          <p className="cell-sub">正在加载最新屏幕截图...</p>
+        ) : screenshotUrl ? (
+          <div className="screenshot-frame">
+            <img src={screenshotUrl} alt="设备当前画面截图" />
+          </div>
+        ) : (
+          <p className="cell-sub">暂无可用截图。</p>
+        )}
+      </ModalDialog>
+
+      {/* Confirmation Dialog */}
+      <ModalDialog
+        open={Boolean(confirmState)}
+        title={confirmState?.title ?? '确认操作'}
+        onClose={() => setConfirmState(null)}
+        footer={
+          <div className="modal-footer-right">
+            <button
+              type="button"
+              className="btn btn--ghost"
+              onClick={() => setConfirmState(null)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className={confirmState?.danger ? 'btn btn--danger' : 'btn btn--primary'}
+              onClick={() => confirmState && void confirmState.onConfirm()}
+            >
+              {confirmState?.confirmLabel ?? '确认'}
+            </button>
+          </div>
+        }
+      >
+        <p className="confirm-copy">{confirmState?.message}</p>
+      </ModalDialog>
+
+      <ToastRegion toasts={toasts} onDismiss={dismissToast} />
+    </div>
+  );
+}
+export default App;

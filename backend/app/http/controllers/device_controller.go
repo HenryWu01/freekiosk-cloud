@@ -1,0 +1,457 @@
+package controllers
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"go.laravel.com/web"
+	"gorm.io/gorm"
+
+	appmw "freekiosk-cloud/app/middleware"
+	"freekiosk-cloud/app/models"
+	"freekiosk-cloud/app/services"
+)
+
+func jsonRes(status int, payload any) *web.Response {
+	return web.JSON(payload).WithStatus(status).WithHeader("Cache-Control", "no-store")
+}
+
+func jsonErr(status int, msg string) *web.Response {
+	return jsonRes(status, map[string]any{"error": msg})
+}
+
+func decodeOptionalJSONBody(r *web.Request, dst any) error {
+	if r.Body == nil || r.Body == http.NoBody {
+		return nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, services.MaxJSONBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(raw) > services.MaxJSONBytes {
+		return &web.Error{Status: http.StatusRequestEntityTooLarge, Message: "Payload exceeds limit"}
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return &web.Error{Status: http.StatusBadRequest, Message: "Invalid JSON body"}
+	}
+	return nil
+}
+
+// Enroll handles POST /api/v1/devices/enroll/
+func Enroll(r *web.Request) *web.Response {
+	svc := services.From(r)
+
+	var body struct {
+		Token      string         `json:"token"`
+		DeviceInfo map[string]any `json:"device_info"`
+	}
+	if err := decodeOptionalJSONBody(r, &body); err != nil {
+		var webErr *web.Error
+		if errors.As(err, &webErr) {
+			return jsonErr(webErr.Status, webErr.Message)
+		}
+		return jsonErr(http.StatusBadRequest, "Invalid JSON body")
+	}
+
+	tokenVal := strings.TrimSpace(body.Token)
+	if tokenVal == "" {
+		return jsonErr(http.StatusUnauthorized, "Invalid enrollment token")
+	}
+
+	var tokenRec models.EnrollmentToken
+	if err := svc.DB.First(&tokenRec, "token = ?", tokenVal).Error; err != nil {
+		return jsonErr(http.StatusUnauthorized, "Invalid enrollment token")
+	}
+
+	now := time.Now().UTC()
+	if tokenRec.ExpiresAt != nil && tokenRec.ExpiresAt.Before(now) {
+		return jsonErr(http.StatusUnauthorized, "Enrollment token expired")
+	}
+	if !tokenRec.Reusable && tokenRec.UsedCount > 0 {
+		return jsonErr(http.StatusUnauthorized, "Enrollment token already used")
+	}
+
+	deviceID := uuid.NewString()
+	apiKey := services.RandomHex(32)
+	infoMap := body.DeviceInfo
+	if infoMap == nil {
+		infoMap = map[string]any{}
+	}
+
+	err := svc.DB.Transaction(func(tx *gorm.DB) error {
+		tokenRec.UsedCount++
+		tokenRec.LastUsedAt = &now
+		if err := tx.Save(&tokenRec).Error; err != nil {
+			return err
+		}
+
+		dev := models.Device{
+			DeviceID:       deviceID,
+			APIKeyHash:     services.SHA256Hex(apiKey),
+			DeviceInfoJSON: services.EncodeJSON(infoMap),
+			TelemetryJSON:  "{}",
+			LastSeenAt:     &now,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		}
+		return tx.Create(&dev).Error
+	})
+	if err != nil {
+		return jsonErr(http.StatusInternalServerError, "Failed to enroll device")
+	}
+
+	return jsonRes(http.StatusOK, map[string]any{
+		"device_id":         deviceID,
+		"api_key":           apiKey,
+		"organization_name": svc.OrgName,
+	})
+}
+
+// Heartbeat handles POST /api/v1/devices/{deviceId}/heartbeat/
+// Defaults to sync_action: "none" so local / ADB configuration is never overwritten.
+func Heartbeat(r *web.Request) *web.Response {
+	svc := services.From(r)
+	dev := appmw.DeviceFrom(r)
+
+	body := map[string]any{}
+	if err := decodeOptionalJSONBody(r, &body); err != nil {
+		var webErr *web.Error
+		if errors.As(err, &webErr) {
+			return jsonErr(webErr.Status, webErr.Message)
+		}
+		return jsonErr(http.StatusBadRequest, "Invalid JSON body")
+	}
+
+	now := time.Now().UTC()
+	dev.LastSeenAt = &now
+
+	// Separate config metadata from telemetry fields
+	telemetry := map[string]any{}
+	for k, v := range body {
+		switch k {
+		case "config", "config_version", "config_updated_at", "sensitive_config":
+			continue
+		default:
+			telemetry[k] = v
+		}
+	}
+	if len(telemetry) > 0 {
+		dev.TelemetryJSON = services.EncodeJSON(telemetry)
+	}
+	if cfgVal, ok := body["config"]; ok {
+		if cfgMap, ok := cfgVal.(map[string]any); ok {
+			dev.ConfigJSON = services.EncodeJSON(cfgMap)
+		}
+	}
+	if updatedStr, ok := body["config_updated_at"].(string); ok && updatedStr != "" {
+		dev.ConfigUpdatedAt = &updatedStr
+	}
+
+	reportedVersion := 0
+	if v, ok := body["config_version"].(float64); ok {
+		reportedVersion = int(v)
+	}
+	dev.ConfigVersion = reportedVersion
+
+	// Clear optional one-shot pending config once device confirms applying it
+	if dev.PendingConfigJSON != "" {
+		targetVer := dev.PendingConfigVersion
+		if targetVer < 1 {
+			targetVer = 1
+		}
+		if reportedVersion >= targetVer {
+			dev.PendingConfigJSON = ""
+		}
+	}
+
+	shouldApplyConfig := dev.PendingConfigJSON != ""
+	var pendingConfig any
+	syncAction := "none"
+	respConfigVersion := reportedVersion
+	if shouldApplyConfig {
+		syncAction = "apply"
+		pendingConfig = services.DecodeJSONAny(dev.PendingConfigJSON)
+		respConfigVersion = dev.PendingConfigVersion
+	}
+
+	forceUnenroll := dev.ForceUnenroll
+	if forceUnenroll {
+		dev.UnenrolledAt = &now
+	}
+	dev.UpdatedAt = now
+
+	if err := svc.DB.Save(dev).Error; err != nil {
+		return jsonErr(http.StatusInternalServerError, "Failed to save heartbeat")
+	}
+
+	// Intentionally omit playlist_version so Digital Signage remains untouched.
+	return jsonRes(http.StatusOK, map[string]any{
+		"status":           "ok",
+		"pending_commands": svc.PendingCountFor(dev.DeviceID),
+		"server_time":      services.FormatTime(now),
+		"sync_action":      syncAction,
+		"config":           pendingConfig,
+		"sensitive_config": nil,
+		"config_version":   respConfigVersion,
+		"force_unenroll":   forceUnenroll,
+	})
+}
+
+// Updates handles GET /api/v1/devices/{deviceId}/updates/
+// Returns a JSON array (never null) of pending silent OTA APK installs and marks them "sent".
+func Updates(r *web.Request) *web.Response {
+	svc := services.From(r)
+	dev := appmw.DeviceFrom(r)
+
+	var pending []models.ApkUpdate
+	if err := svc.DB.Where("device_id = ? AND status = ?", dev.DeviceID, "pending").
+		Order("created_at ASC").
+		Find(&pending).Error; err != nil {
+		return jsonErr(http.StatusInternalServerError, "Failed to query updates")
+	}
+
+	baseURL := svc.ResolveBaseURL(r)
+	sentAt := time.Now().UTC()
+
+	type updateItem struct {
+		CommandID   string  `json:"command_id"`
+		PackageName string  `json:"package_name"`
+		VersionName *string `json:"version_name"`
+		DownloadURL string  `json:"download_url"`
+	}
+	payload := make([]updateItem, 0, len(pending))
+
+	if len(pending) > 0 {
+		_ = svc.DB.Transaction(func(tx *gorm.DB) error {
+			for i := range pending {
+				u := &pending[i]
+				resolvedURL := ""
+				if u.DownloadURL != nil && *u.DownloadURL != "" {
+					resolvedURL = *u.DownloadURL
+				} else if u.ApkFilename != nil && *u.ApkFilename != "" {
+					resolvedURL = fmt.Sprintf("%s/api/v1/apks/%s", baseURL, url.PathEscape(*u.ApkFilename))
+				}
+
+				u.Status = "sent"
+				u.SentAt = &sentAt
+				u.ResolvedDownloadURL = resolvedURL
+				if err := tx.Save(u).Error; err != nil {
+					return err
+				}
+
+				payload = append(payload, updateItem{
+					CommandID:   u.CommandID,
+					PackageName: u.PackageName,
+					VersionName: u.VersionName,
+					DownloadURL: resolvedURL,
+				})
+			}
+			return nil
+		})
+	}
+
+	return jsonRes(http.StatusOK, payload)
+}
+
+// Commands handles GET /api/v1/devices/{deviceId}/commands/
+func Commands(r *web.Request) *web.Response {
+	svc := services.From(r)
+	dev := appmw.DeviceFrom(r)
+
+	now := time.Now().UTC()
+	var pending []models.DeviceCommand
+	if err := svc.DB.Where("device_id = ? AND status = ? AND (expires_at IS NULL OR expires_at > ?)", dev.DeviceID, "pending", now).
+		Order("created_at ASC").
+		Find(&pending).Error; err != nil {
+		return jsonErr(http.StatusInternalServerError, "Failed to query commands")
+	}
+
+	type cmdItem struct {
+		ID        string         `json:"id"`
+		Type      string         `json:"type"`
+		Params    map[string]any `json:"params"`
+		CreatedAt string         `json:"created_at"`
+		ExpiresAt *string        `json:"expires_at"`
+	}
+	commands := make([]cmdItem, 0, len(pending))
+
+	if len(pending) > 0 {
+		_ = svc.DB.Transaction(func(tx *gorm.DB) error {
+			for i := range pending {
+				c := &pending[i]
+				c.Status = "sent"
+				c.SentAt = &now
+				if err := tx.Save(c).Error; err != nil {
+					return err
+				}
+				commands = append(commands, cmdItem{
+					ID:        c.ID,
+					Type:      c.Type,
+					Params:    services.DecodeJSONMap(c.ParamsJSON),
+					CreatedAt: services.FormatTime(c.CreatedAt),
+					ExpiresAt: services.FormatTimePtr(c.ExpiresAt),
+				})
+			}
+			return nil
+		})
+	}
+
+	return jsonRes(http.StatusOK, map[string]any{"commands": commands})
+}
+
+// CommandResult handles POST /api/v1/commands/{commandId}/result/
+func CommandResult(r *web.Request) *web.Response {
+	svc := services.From(r)
+	dev := appmw.DeviceFrom(r)
+	commandID := r.PathValue("commandId")
+
+	var body struct {
+		Status       string `json:"status"`
+		Result       any    `json:"result"`
+		ErrorMessage string `json:"error_message"`
+	}
+	if err := decodeOptionalJSONBody(r, &body); err != nil {
+		var webErr *web.Error
+		if errors.As(err, &webErr) {
+			return jsonErr(webErr.Status, webErr.Message)
+		}
+		return jsonErr(http.StatusBadRequest, "Invalid JSON body")
+	}
+
+	status := "error"
+	if body.Status == "success" {
+		status = "success"
+	}
+	now := time.Now().UTC()
+	resultJSON := services.EncodeJSON(body.Result)
+
+	// Check APK updates first
+	var updateRec models.ApkUpdate
+	if err := svc.DB.Where("command_id = ? AND device_id = ?", commandID, dev.DeviceID).First(&updateRec).Error; err == nil {
+		updateRec.Status = status
+		updateRec.ResultJSON = resultJSON
+		updateRec.ErrorMessage = body.ErrorMessage
+		updateRec.CompletedAt = &now
+		if err := svc.DB.Save(&updateRec).Error; err != nil {
+			return jsonErr(http.StatusInternalServerError, "Failed to record update result")
+		}
+		return jsonRes(http.StatusOK, map[string]any{"status": "ok"})
+	}
+
+	// Otherwise check generic device commands
+	var cmdRec models.DeviceCommand
+	if err := svc.DB.Where("id = ? AND device_id = ?", commandID, dev.DeviceID).First(&cmdRec).Error; err == nil {
+		cmdRec.Status = status
+		cmdRec.ResultJSON = resultJSON
+		cmdRec.ErrorMessage = body.ErrorMessage
+		cmdRec.CompletedAt = &now
+		if err := svc.DB.Save(&cmdRec).Error; err != nil {
+			return jsonErr(http.StatusInternalServerError, "Failed to record command result")
+		}
+		return jsonRes(http.StatusOK, map[string]any{"status": "ok"})
+	}
+
+	return jsonErr(http.StatusNotFound, "Unknown command_id")
+}
+
+// UploadScreenshot handles POST /api/v1/devices/{deviceId}/screenshot/
+func UploadScreenshot(r *web.Request) *web.Response {
+	svc := services.From(r)
+	dev := appmw.DeviceFrom(r)
+
+	var imageBytes []byte
+	contentType := strings.ToLower(r.Header.Get("Content-Type"))
+	if strings.Contains(contentType, "multipart/form-data") {
+		var form struct {
+			Image *web.Upload `json:"image"`
+		}
+		if err := r.BindInto(&form); err != nil {
+			return jsonErr(http.StatusBadRequest, "Invalid multipart screenshot upload")
+		}
+		if form.Image == nil {
+			return jsonErr(http.StatusBadRequest, "Missing 'image' file field")
+		}
+		f, err := form.Image.Open()
+		if err != nil {
+			return jsonErr(http.StatusInternalServerError, "Failed to read uploaded screenshot")
+		}
+		defer f.Close()
+		data, err := io.ReadAll(io.LimitReader(f, services.MaxScreenshotBytes+1))
+		if err != nil {
+			return jsonErr(http.StatusInternalServerError, "Failed to read uploaded screenshot")
+		}
+		if len(data) > services.MaxScreenshotBytes {
+			return jsonErr(http.StatusRequestEntityTooLarge, "Screenshot exceeds limit")
+		}
+		imageBytes = data
+	} else {
+		data, err := io.ReadAll(io.LimitReader(r.Body, services.MaxScreenshotBytes+1))
+		if err != nil {
+			return jsonErr(http.StatusBadRequest, "Failed to read screenshot body")
+		}
+		if len(data) > services.MaxScreenshotBytes {
+			return jsonErr(http.StatusRequestEntityTooLarge, "Screenshot exceeds limit")
+		}
+		imageBytes = data
+	}
+
+	if len(imageBytes) == 0 {
+		return jsonErr(http.StatusBadRequest, "Empty screenshot")
+	}
+
+	dest := svc.ScreenshotPath(dev.DeviceID)
+	if err := os.WriteFile(dest, imageBytes, 0o644); err != nil {
+		return jsonErr(http.StatusInternalServerError, "Failed to save screenshot")
+	}
+
+	now := time.Now().UTC()
+	dev.LastScreenshotAt = &now
+	dev.UpdatedAt = now
+	_ = svc.DB.Save(dev).Error
+
+	return jsonRes(http.StatusOK, map[string]any{
+		"status": "ok",
+		"bytes":  len(imageBytes),
+	})
+}
+
+// Unenroll handles POST /api/v1/devices/{deviceId}/unenroll/
+func Unenroll(r *web.Request) *web.Response {
+	svc := services.From(r)
+	dev := appmw.DeviceFrom(r)
+
+	now := time.Now().UTC()
+	dev.UnenrolledAt = &now
+	dev.UpdatedAt = now
+	if err := svc.DB.Save(dev).Error; err != nil {
+		return jsonErr(http.StatusInternalServerError, "Failed to unenroll device")
+	}
+	return jsonRes(http.StatusOK, map[string]any{"status": "ok"})
+}
+
+// DownloadAPK handles GET /api/v1/apks/{filename}
+func DownloadAPK(r *web.Request) *web.Response {
+	svc := services.From(r)
+	rawName := r.PathValue("filename")
+	filePath, err := svc.APKPath(rawName)
+	if err != nil {
+		return jsonErr(http.StatusBadRequest, "Invalid APK filename")
+	}
+	if _, err := os.Stat(filePath); err != nil {
+		return jsonErr(http.StatusNotFound, "APK not found")
+	}
+	return web.Download(filePath, rawName).
+		WithHeader("Content-Type", "application/vnd.android.package-archive").
+		WithHeader("Cache-Control", "no-store")
+}
