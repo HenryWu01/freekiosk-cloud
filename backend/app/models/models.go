@@ -113,6 +113,21 @@ type DeviceCommand struct {
 	CompletedAt  *time.Time `json:"completed_at"`
 }
 
+// ConfigPush tracks every one-shot config push, sensitive credential push (e.g. remote PIN),
+// and managed profile sync so they appear in Recent History with pending -> sent -> success status.
+type ConfigPush struct {
+	ID            string     `gorm:"primaryKey;size:64" json:"id"`
+	DeviceID      string     `gorm:"index;size:64;not null" json:"device_id"`
+	Kind          string     `gorm:"size:32;not null" json:"kind"` // config_push | sensitive_push | profile_sync
+	ConfigVersion int        `gorm:"not null;default:0" json:"config_version"`
+	Summary       string     `gorm:"size:255;not null" json:"summary"`
+	Detail        string     `gorm:"type:text;not null;default:''" json:"detail"`
+	Status        string     `gorm:"index;size:32;not null" json:"status"` // pending | sent | success | error
+	CreatedAt     time.Time  `gorm:"index" json:"created_at"`
+	SentAt        *time.Time `json:"sent_at"`
+	CompletedAt   *time.Time `json:"completed_at"`
+}
+
 // TelemetrySnapshot records periodic historical telemetry samples for diagnosing battery/network/storage issues.
 type TelemetrySnapshot struct {
 	ID              uint      `gorm:"primaryKey;autoIncrement" json:"id"`
@@ -176,6 +191,7 @@ func AutoMigrate(db *gorm.DB) error {
 		&Device{},
 		&ApkUpdate{},
 		&DeviceCommand{},
+		&ConfigPush{},
 		&TelemetrySnapshot{},
 		&AuditLog{},
 		&AlertChannel{},

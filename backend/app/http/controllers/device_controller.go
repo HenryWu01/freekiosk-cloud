@@ -182,6 +182,20 @@ func Heartbeat(r *web.Request) *web.Response {
 	}
 	dev.ConfigVersion = reportedVersion
 
+	// Confirm any in-flight ConfigPush records whose target version has been reported back by the device
+	if reportedVersion > 0 {
+		var confirmed []models.ConfigPush
+		svc.DB.Where("device_id = ? AND status IN ? AND config_version <= ?", dev.DeviceID, []string{"pending", "sent"}, reportedVersion).Find(&confirmed)
+		if len(confirmed) > 0 {
+			_ = svc.DB.Model(&models.ConfigPush{}).
+				Where("device_id = ? AND status IN ? AND config_version <= ?", dev.DeviceID, []string{"pending", "sent"}, reportedVersion).
+				Updates(map[string]any{"status": "success", "completed_at": &now}).Error
+			svc.RecordAudit("device:"+dev.DeviceID, "config", "config.applied", dev.DeviceID, fmt.Sprintf("设备 %s 已确认应用配置 v%d", services.DeviceDisplayName(dev), reportedVersion), map[string]any{
+				"config_version": reportedVersion,
+			})
+		}
+	}
+
 	// Clear optional one-shot pending config/sensitive_config once device confirms applying it
 	if dev.PendingConfigJSON != "" || dev.PendingSensitiveConfigEnc != "" {
 		targetVer := dev.PendingConfigVersion
@@ -207,15 +221,19 @@ func Heartbeat(r *web.Request) *web.Response {
 	var pendingSensitive any
 	syncAction := "none"
 	respConfigVersion := reportedVersion
+	deliveredProfileName := ""
+	deliveredProfileVer := 0
 
 	if hasOneShot {
 		syncAction = "apply"
 		if dev.PendingConfigJSON != "" {
-			pendingConfig = services.DecodeJSONAny(dev.PendingConfigJSON)
+			normalized, _ := services.NormalizeFreeKioskConfig(services.DecodeJSONMap(dev.PendingConfigJSON))
+			pendingConfig = normalized
 		} else if dev.ConfigJSON != "" {
 			// CloudSyncService.ts requires `data.config` to be truthy to apply `sensitive_config`.
-			// Echo the device's own last reported config so non-sensitive settings stay untouched.
-			pendingConfig = services.DecodeJSONAny(dev.ConfigJSON)
+			// Echo the device's own last reported structured config so non-sensitive settings stay untouched.
+			normalized, _ := services.NormalizeFreeKioskConfig(services.DecodeJSONMap(dev.ConfigJSON))
+			pendingConfig = normalized
 		} else {
 			pendingConfig = map[string]any{}
 		}
@@ -235,8 +253,8 @@ func Heartbeat(r *web.Request) *web.Response {
 				if prof.Version > targetVer {
 					targetVer = prof.Version
 				}
-				baseCfg := services.DecodeJSONMap(dev.ConfigJSON)
-				profCfg := services.DecodeJSONMap(prof.ConfigJSON)
+				baseCfg, _ := services.NormalizeFreeKioskConfig(services.DecodeJSONMap(dev.ConfigJSON))
+				profCfg, _ := services.NormalizeFreeKioskConfig(services.DecodeJSONMap(prof.ConfigJSON))
 				mergedCfg := services.DeepMergeMap(baseCfg, profCfg)
 
 				syncAction = "apply"
@@ -250,6 +268,43 @@ func Heartbeat(r *web.Request) *web.Response {
 				dev.PendingProfileID = prof.ID
 				dev.PendingProfileVersion = prof.Version
 				dev.PendingConfigVersion = targetVer
+				deliveredProfileName = prof.Name
+				deliveredProfileVer = prof.Version
+			}
+		}
+	}
+
+	if syncAction == "apply" {
+		if deliveredProfileName != "" {
+			// Record profile sync delivery once per target version
+			var existingCount int64
+			svc.DB.Model(&models.ConfigPush{}).
+				Where("device_id = ? AND kind = ? AND config_version = ? AND status IN ?", dev.DeviceID, "profile_sync", respConfigVersion, []string{"pending", "sent"}).
+				Count(&existingCount)
+			if existingCount == 0 {
+				_ = svc.DB.Create(&models.ConfigPush{
+					ID:            uuid.NewString(),
+					DeviceID:      dev.DeviceID,
+					Kind:          "profile_sync",
+					ConfigVersion: respConfigVersion,
+					Summary:       fmt.Sprintf("模板同步：%s (v%d → 设备 v%d)", deliveredProfileName, deliveredProfileVer, respConfigVersion),
+					Detail:        "sync_mode=managed",
+					Status:        "sent",
+					CreatedAt:     now,
+					SentAt:        &now,
+				}).Error
+				svc.RecordAudit("device:"+dev.DeviceID, "config", "config.delivered", dev.DeviceID, fmt.Sprintf("设备 %s 通过心跳拉取托管模板 %s (v%d)", services.DeviceDisplayName(dev), deliveredProfileName, deliveredProfileVer), map[string]any{
+					"config_version": respConfigVersion,
+				})
+			}
+		} else {
+			res := svc.DB.Model(&models.ConfigPush{}).
+				Where("device_id = ? AND status = ? AND config_version <= ?", dev.DeviceID, "pending", respConfigVersion).
+				Updates(map[string]any{"status": "sent", "sent_at": &now})
+			if res.RowsAffected > 0 {
+				svc.RecordAudit("device:"+dev.DeviceID, "config", "config.delivered", dev.DeviceID, fmt.Sprintf("设备 %s 已通过心跳拉取待应用配置 v%d", services.DeviceDisplayName(dev), respConfigVersion), map[string]any{
+					"config_version": respConfigVersion,
+				})
 			}
 		}
 	}

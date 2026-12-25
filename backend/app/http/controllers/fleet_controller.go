@@ -198,6 +198,8 @@ func CreateProfile(r *web.Request) *web.Response {
 	cfg := body.Config
 	if cfg == nil {
 		cfg = map[string]any{}
+	} else {
+		cfg, _ = services.NormalizeFreeKioskConfig(cfg)
 	}
 	sensEnc := ""
 	cleanSens := sanitizeSensitiveConfig(body.SensitiveConfig, true)
@@ -270,7 +272,8 @@ func UpdateProfile(r *web.Request) *web.Response {
 
 	bumped := false
 	if body.Config != nil {
-		prof.ConfigJSON = services.EncodeJSON(body.Config)
+		normalized, _ := services.NormalizeFreeKioskConfig(body.Config)
+		prof.ConfigJSON = services.EncodeJSON(normalized)
 		bumped = true
 	}
 	if body.ClearSensitiveConfig {

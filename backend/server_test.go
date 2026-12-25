@@ -564,8 +564,9 @@ func TestSensitiveConfigEncryptionAndCommandAlignment(t *testing.T) {
 		t.Fatalf("expected sync_action=apply version=2, got %d %v", code, hbApply)
 	}
 	echoedCfg, ok := hbApply["config"].(map[string]any)
-	if !ok || echoedCfg["display_mode"] != "external_app" {
-		t.Fatalf("expected existing config echoed alongside sensitive_config so CloudSyncService applies it, got %v", hbApply["config"])
+	echoedGen, _ := echoedCfg["general"].(map[string]any)
+	if !ok || echoedGen["displayMode"] != "external_app" {
+		t.Fatalf("expected existing config echoed (normalized) alongside sensitive_config so CloudSyncService applies it, got %v", hbApply["config"])
 	}
 	pushedSens, ok := hbApply["sensitive_config"].(map[string]any)
 	if !ok || pushedSens["pin"] != "987654" || pushedSens["mqttPassword"] != "rotated-mqtt-password" {

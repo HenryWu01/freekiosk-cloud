@@ -340,3 +340,120 @@ func TestAlertsWebhookSigningAuditCSVAndTelemetryHistory(t *testing.T) {
 		t.Fatalf("unexpected CSV export response: status=%d body=%s", csvResp.StatusCode, string(csvRaw))
 	}
 }
+
+func TestFlatBackupConfigNormalizationAndConfigPushHistory(t *testing.T) {
+	srv, err := app.New(app.Options{
+		DataDir:    t.TempDir(),
+		AdminToken: "admin-flat",
+		QuietLogs:  true,
+	})
+	if err != nil {
+		t.Fatalf("boot failed: %v", err)
+	}
+	defer srv.Close()
+	ts := httptest.NewServer(srv.App)
+	defer ts.Close()
+	client := ts.Client()
+	admin := "admin-flat"
+
+	_, tokRes, _ := doJSON(t, client, http.MethodPost, ts.URL+"/admin/tokens", admin, map[string]any{})
+	_, eRes, _ := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/devices/enroll/", "", map[string]any{"token": tokRes["token"].(string)})
+	devID, apiKey := eRes["device_id"].(string), eRes["api_key"].(string)
+
+	// Push flat/backup JSON matching real user payload (string booleans, flat keys, managed_apps, multi_app_appearance)
+	code, pushRes, _ := doJSON(t, client, http.MethodPost, ts.URL+"/admin/devices/"+devID+"/config", admin, map[string]any{
+		"config": map[string]any{
+			"display_mode":           "external_app",
+			"external_app_mode":      "multi",
+			"kiosk_enabled":          "true",
+			"auto_launch":            "true",
+			"block_factory_reset":    "true",
+			"allow_power_button":     "false",
+			"return_mode":            "button",
+			"return_button_position": "top-left",
+			"webview_zoom_level":     "100",
+			"managed_apps": []map[string]any{
+				{"packageName": "com.example.kioskapp", "displayName": "示例业务应用", "showOnHomeScreen": true},
+			},
+			"multi_app_appearance": map[string]any{
+				"title":           "Example Kiosk Organization",
+				"backgroundColor": "#ffffff",
+				"showLogo":        true,
+				"showTitle":       true,
+			},
+		},
+	})
+	if code != http.StatusOK || pushRes["converted_flat_keys"].(float64) < 10 {
+		t.Fatalf("expected flat keys converted, got %d %v", code, pushRes)
+	}
+
+	// Verify pending ConfigPush appears immediately in /admin/overview history
+	_, ov1, _ := doJSON(t, client, http.MethodGet, ts.URL+"/admin/overview", admin, nil)
+	hist1 := ov1["history"].([]any)
+	if len(hist1) != 1 || hist1[0].(map[string]any)["kind"] != "config_push" || hist1[0].(map[string]any)["status"] != "pending" {
+		t.Fatalf("expected 1 pending config_push in overview history, got %v", hist1)
+	}
+
+	// Heartbeat receives properly nested general / display / security JSON (readable by StorageService.importConfig)
+	code, hbApply, _ := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/devices/"+devID+"/heartbeat/", apiKey, map[string]any{
+		"config_version": 0,
+	})
+	if code != http.StatusOK || hbApply["sync_action"] != "apply" {
+		t.Fatalf("expected sync_action=apply, got %d %v", code, hbApply)
+	}
+	cfg := hbApply["config"].(map[string]any)
+	if _, leakedFlat := cfg["display_mode"]; leakedFlat {
+		t.Fatalf("flat key display_mode should have been normalized & stripped, got %v", cfg)
+	}
+	gen := cfg["general"].(map[string]any)
+	ext := gen["externalApp"].(map[string]any)
+	appObj := ext["appearance"].(map[string]any)
+	sec := cfg["security"].(map[string]any)
+	if gen["displayMode"] != "external_app" || ext["mode"] != "multi" || appObj["backgroundColor"] != "#ffffff" || sec["kioskEnabled"] != true || sec["allowPowerButton"] != false || sec["returnMode"] != "button" {
+		t.Fatalf("normalized nested config mismatch: general=%v security=%v", gen, sec)
+	}
+	if len(gen["managedApps"].([]any)) != 1 {
+		t.Fatalf("expected 1 managedApp in general.managedApps, got %v", gen["managedApps"])
+	}
+
+	// History item should now be "sent"
+	_, ov2, _ := doJSON(t, client, http.MethodGet, ts.URL+"/admin/overview", admin, nil)
+	if ov2["history"].([]any)[0].(map[string]any)["status"] != "sent" {
+		t.Fatalf("expected config_push status=sent after delivery, got %v", ov2["history"])
+	}
+
+	// Device confirms config_version=1 -> history transitions to "success"
+	_, hbConfirm, _ := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/devices/"+devID+"/heartbeat/", apiKey, map[string]any{
+		"config_version": 1,
+	})
+	if hbConfirm["sync_action"] != "none" {
+		t.Fatalf("expected sync_action=none after confirm, got %v", hbConfirm)
+	}
+	_, ov3, _ := doJSON(t, client, http.MethodGet, ts.URL+"/admin/overview", admin, nil)
+	if ov3["history"].([]any)[0].(map[string]any)["status"] != "success" {
+		t.Fatalf("expected config_push status=success after confirm, got %v", ov3["history"])
+	}
+
+	// Push sensitive_config (remote PIN) -> appears in history without leaking plaintext PIN!
+	code, _, _ = doJSON(t, client, http.MethodPost, ts.URL+"/admin/devices/"+devID+"/config", admin, map[string]any{
+		"sensitive_config": map[string]any{"pin": "246810"},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("expected 200 sensitive_push, got %d", code)
+	}
+	_, ov4, _ := doJSON(t, client, http.MethodGet, ts.URL+"/admin/overview", admin, nil)
+	top := ov4["history"].([]any)[0].(map[string]any)
+	if top["kind"] != "sensitive_push" || strings.Contains(top["summary"].(string), "246810") || strings.Contains(top["detail"].(string), "246810") {
+		t.Fatalf("unexpected sensitive_push history entry: %v", top)
+	}
+
+	// Verify audit logs contain config.pushed, config.delivered, and config.applied
+	_, alRes, _ := doJSON(t, client, http.MethodGet, ts.URL+"/admin/audit-logs?category=config", admin, nil)
+	actions := map[string]bool{}
+	for _, raw := range alRes["logs"].([]any) {
+		actions[raw.(map[string]any)["action"].(string)] = true
+	}
+	if !actions["config.pushed"] || !actions["config.delivered"] || !actions["config.applied"] {
+		t.Fatalf("expected full audit lifecycle (pushed/delivered/applied), got %v", actions)
+	}
+}

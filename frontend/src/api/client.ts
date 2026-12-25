@@ -110,7 +110,7 @@ export class CloudApiClient {
       config?: Record<string, unknown>;
       sensitive_config?: SensitiveConfig;
     },
-  ): Promise<{ status: string; config_version: number }> {
+  ): Promise<{ status: string; config_version: number; converted_flat_keys?: number }> {
     return this.requestJSON(
       `/admin/devices/${encodeURIComponent(deviceId)}/config`,
       {

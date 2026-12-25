@@ -197,24 +197,29 @@ export function App() {
     [pushToast],
   );
 
-  // Initial load & 5-second background refresh while signed in
+  // Poll faster (2s) while any device has pending config/commands; 5s when idle
+  const hasAnyPending = Boolean(
+    overview?.devices?.some((d) => !d.unenrolled_at && (d.has_pending_config || d.pending_commands > 0)),
+  );
   useEffect(() => {
     if (!client) return;
     let active = true;
-    setAuthLoading(true);
-    void loadOverview(client).finally(() => {
-      if (active) setAuthLoading(false);
-    });
+    if (!overview) {
+      setAuthLoading(true);
+      void loadOverview(client).finally(() => {
+        if (active) setAuthLoading(false);
+      });
+    }
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
         void loadOverview(client, { silent: true });
       }
-    }, 5000);
+    }, hasAnyPending ? 2000 : 5000);
     return () => {
       active = false;
       window.clearInterval(timer);
     };
-  }, [client, loadOverview]);
+  }, [client, loadOverview, hasAnyPending]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Load Alerts when visiting the alerts tab
   const loadAlerts = useCallback(async () => {
@@ -682,8 +687,12 @@ export function App() {
         config: parsed,
       });
       setConfigModalDevice(null);
+      const convHint =
+        res.converted_flat_keys && res.converted_flat_keys > 0
+          ? `（已自动将 ${res.converted_flat_keys} 项扁平/备份键转换为云端嵌套格式）`
+          : '';
       pushToast(
-        `已排队单次配置下发（v${res.config_version}），应用完成后自动恢复 sync_action="none"`,
+        `已排队单次配置下发 v${res.config_version}${convHint}，平板将在下次 30s 心跳拉取生效`,
         'success',
       );
       await loadOverview(client, { silent: true });
@@ -1672,7 +1681,7 @@ export function App() {
           <div className="field">
             <label htmlFor="oneshot-config-json">单次覆盖配置 JSON</label>
             <span id="oneshot-config-hint" className="field__hint">
-              仅在下次心跳下发一次（sync_action: &quot;apply&quot;），设备确认版本后自动恢复 sync_action: &quot;none&quot;。
+              同时兼容 FreeKiosk 云端嵌套 JSON（general/display/security/advanced）和本地备份/ADB 扁平 JSON（后端自动转换）。设备在下次 30 秒心跳拉取生效后自动恢复 sync_action: &quot;none&quot;。
             </span>
             <textarea
               id="oneshot-config-json"

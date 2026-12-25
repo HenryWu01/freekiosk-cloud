@@ -49,6 +49,9 @@ func Overview(r *web.Request) *web.Response {
 	var commands []models.DeviceCommand
 	svc.DB.Order("created_at DESC").Limit(60).Find(&commands)
 
+	var configPushes []models.ConfigPush
+	svc.DB.Order("created_at DESC").Limit(60).Find(&configPushes)
+
 	type historyItem struct {
 		ID           string  `json:"id"`
 		Kind         string  `json:"kind"`
@@ -62,7 +65,7 @@ func Overview(r *web.Request) *web.Response {
 		Result       any     `json:"result"`
 	}
 
-	history := make([]historyItem, 0, len(updates)+len(commands))
+	history := make([]historyItem, 0, len(updates)+len(commands)+len(configPushes))
 	for _, u := range updates {
 		summary := u.PackageName
 		if u.VersionName != nil && *u.VersionName != "" {
@@ -100,6 +103,20 @@ func Overview(r *web.Request) *web.Response {
 			CompletedAt:  services.FormatTimePtr(c.CompletedAt),
 			ErrorMessage: c.ErrorMessage,
 			Result:       services.DecodeJSONAny(c.ResultJSON),
+		})
+	}
+	for _, cp := range configPushes {
+		history = append(history, historyItem{
+			ID:           cp.ID,
+			Kind:         cp.Kind,
+			DeviceID:     cp.DeviceID,
+			Summary:      cp.Summary,
+			Detail:       cp.Detail,
+			Status:       cp.Status,
+			CreatedAt:    services.FormatTime(cp.CreatedAt),
+			CompletedAt:  services.FormatTimePtr(cp.CompletedAt),
+			ErrorMessage: "",
+			Result:       map[string]any{"config_version": cp.ConfigVersion},
 		})
 	}
 	sort.Slice(history, func(i, j int) bool {
@@ -266,8 +283,11 @@ func PushDeviceConfig(r *web.Request) *web.Response {
 		return jsonErr(http.StatusBadRequest, "Provide config and/or sensitive_config object")
 	}
 
+	convertedCount := 0
 	if body.Config != nil {
-		dev.PendingConfigJSON = services.EncodeJSON(body.Config)
+		normalized, count := services.NormalizeFreeKioskConfig(body.Config)
+		convertedCount = count
+		dev.PendingConfigJSON = services.EncodeJSON(normalized)
 	}
 	if len(cleanSens) > 0 {
 		enc, err := svc.EncryptJSON(cleanSens)
@@ -276,19 +296,70 @@ func PushDeviceConfig(r *web.Request) *web.Response {
 		}
 		dev.PendingSensitiveConfigEnc = enc
 	}
-	dev.PendingConfigVersion = dev.ConfigVersion + 1
-	dev.UpdatedAt = time.Now().UTC()
+
+	nextVer := dev.ConfigVersion + 1
+	if dev.PendingConfigVersion >= nextVer {
+		nextVer = dev.PendingConfigVersion + 1
+	}
+	dev.PendingConfigVersion = nextVer
+	now := time.Now().UTC()
+	dev.UpdatedAt = now
 	if err := svc.DB.Save(&dev).Error; err != nil {
 		return jsonErr(http.StatusInternalServerError, "Failed to queue config")
 	}
-	svc.RecordAudit("admin", "config", "config.pushed", dev.DeviceID, fmt.Sprintf("向设备 %s 排队单次配置下发 (v%d)", services.DeviceDisplayName(&dev), dev.PendingConfigVersion), map[string]any{
+
+	// Record ConfigPush so it appears immediately in Recent History (pending -> sent -> success)
+	pushKind := "config_push"
+	if body.Config == nil && len(cleanSens) > 0 {
+		pushKind = "sensitive_push"
+	}
+	sensKeys := make([]string, 0, len(cleanSens))
+	for k := range cleanSens {
+		sensKeys = append(sensKeys, k)
+	}
+	sort.Strings(sensKeys)
+
+	var summary string
+	var detailParts []string
+	if pushKind == "sensitive_push" {
+		summary = fmt.Sprintf("下发加密凭据 (%s) · v%d", strings.Join(sensKeys, ", "), nextVer)
+		detailParts = append(detailParts, "fields="+strings.Join(sensKeys, ","))
+	} else {
+		summary = fmt.Sprintf("单次配置推送 · v%d", nextVer)
+		if convertedCount > 0 {
+			summary = fmt.Sprintf("单次配置推送 · v%d（自动转换 %d 项扁平配置）", nextVer, convertedCount)
+		}
+		if len(sensKeys) > 0 {
+			detailParts = append(detailParts, "sensitive="+strings.Join(sensKeys, ","))
+		}
+		if convertedCount > 0 {
+			detailParts = append(detailParts, fmt.Sprintf("converted_flat_keys=%d", convertedCount))
+		}
+	}
+	pushRec := models.ConfigPush{
+		ID:            uuid.NewString(),
+		DeviceID:      dev.DeviceID,
+		Kind:          pushKind,
+		ConfigVersion: nextVer,
+		Summary:       summary,
+		Detail:        strings.Join(detailParts, " · "),
+		Status:        "pending",
+		CreatedAt:     now,
+	}
+	_ = svc.DB.Create(&pushRec).Error
+
+	svc.RecordAudit("admin", "config", "config.pushed", dev.DeviceID, fmt.Sprintf("向设备 %s %s", services.DeviceDisplayName(&dev), summary), map[string]any{
+		"config_version":       nextVer,
 		"has_config":           body.Config != nil,
 		"has_sensitive_config": len(cleanSens) > 0,
+		"sensitive_fields":     sensKeys,
+		"converted_flat_keys":  convertedCount,
 	})
 
 	return jsonRes(http.StatusOK, map[string]any{
-		"status":         "queued",
-		"config_version": dev.PendingConfigVersion,
+		"status":              "queued",
+		"config_version":      dev.PendingConfigVersion,
+		"converted_flat_keys": convertedCount,
 	})
 }
 
@@ -319,6 +390,7 @@ func DeleteDevice(r *web.Request) *web.Response {
 	_ = svc.DB.Transaction(func(tx *gorm.DB) error {
 		tx.Delete(&models.ApkUpdate{}, "device_id = ?", deviceID)
 		tx.Delete(&models.DeviceCommand{}, "device_id = ?", deviceID)
+		tx.Delete(&models.ConfigPush{}, "device_id = ?", deviceID)
 		tx.Delete(&models.TelemetrySnapshot{}, "device_id = ?", deviceID)
 		tx.Delete(&models.Device{}, "device_id = ?", deviceID)
 		return nil
