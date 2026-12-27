@@ -4,6 +4,7 @@ export interface DeviceInfo {
   android_version?: string;
   app_version?: string;
   serial_number?: string;
+  imei?: string;
   capabilities?: string[];
   form_factor?: 'tablet' | 'tv' | string;
   android_id?: string;
@@ -58,6 +59,8 @@ export interface DeviceTelemetry {
     manufacturer?: string;
     android_version?: string;
     android_id?: string;
+    serial_number?: string;
+    imei?: string;
     form_factor?: 'tablet' | 'tv' | string;
     free_storage_mb?: number;
     free_memory_mb?: number;
@@ -121,6 +124,8 @@ export interface DeviceSummary {
   transport?: 'websocket' | 'http' | string;
   unenrolled_at: string | null;
   force_unenroll: boolean;
+  serial_number?: string;
+  imei?: string;
   device_info: DeviceInfo;
   telemetry: DeviceTelemetry;
   config_version: number;

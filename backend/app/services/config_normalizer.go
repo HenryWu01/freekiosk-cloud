@@ -54,6 +54,7 @@ var flatKeyMapping = map[string]nestedTarget{
 	"media_player_show_controls":   {[]string{"general", "mediaPlayer", "showControls"}, "bool"},
 	"media_player_fit_mode":        {[]string{"general", "mediaPlayer", "fitMode"}, "string"},
 	"media_player_bg_color":        {[]string{"general", "mediaPlayer", "bgColor"}, "string"},
+	"media_player_blur_fill":       {[]string{"general", "mediaPlayer", "blurFill"}, "bool"},
 	"media_player_transition":      {[]string{"general", "mediaPlayer", "transition"}, "bool"},
 	"media_player_transition_duration": {[]string{"general", "mediaPlayer", "transitionDuration"}, "number"},
 	"media_player_mute":            {[]string{"general", "mediaPlayer", "mute"}, "bool"},
@@ -61,8 +62,10 @@ var flatKeyMapping = map[string]nestedTarget{
 	"http_basic_auth_username":     {[]string{"general", "httpBasicAuth", "username"}, "string"},
 	"external_app_package":         {[]string{"general", "externalApp", "package"}, "string"},
 	"external_app_mode":            {[]string{"general", "externalApp", "mode"}, "string"},
-	"multi_app_appearance":         {[]string{"general", "externalApp", "appearance"}, "json"},
-	"external_app_test_mode":       {[]string{"general", "externalApp", "testMode"}, "bool"},
+	"multi_app_appearance":           {[]string{"general", "externalApp", "appearance"}, "json"},
+	"multi_app_home_button":          {[]string{"general", "externalApp", "homeButton"}, "bool"},
+	"multi_app_home_button_position": {[]string{"general", "externalApp", "homeButtonPosition"}, "string"},
+	"external_app_test_mode":         {[]string{"general", "externalApp", "testMode"}, "bool"},
 	"managed_apps":                 {[]string{"general", "managedApps"}, "json"},
 	"dashboard_mode":               {[]string{"general", "dashboardMode"}, "bool"},
 	"dashboard_mode_enabled":       {[]string{"general", "dashboardMode"}, "bool"},
@@ -106,6 +109,7 @@ var flatKeyMapping = map[string]nestedTarget{
 	"disable_user_zoom":              {[]string{"display", "zoom", "disableUserZoom"}, "bool"},
 	"disable_overscroll":             {[]string{"display", "disableOverscroll"}, "bool"},
 	"dark_webview_background":        {[]string{"display", "darkWebViewBackground"}, "bool"},
+	"app_theme":                      {[]string{"display", "appTheme"}, "string"},
 	"pull_to_refresh":                {[]string{"display", "pullToRefresh"}, "bool"},
 	"custom_user_agent":              {[]string{"display", "customUserAgent"}, "string"},
 	"screensaver_enabled":            {[]string{"display", "screensaver", "enabled"}, "bool"},
@@ -167,7 +171,9 @@ var flatKeyMapping = map[string]nestedTarget{
 	"allow_hardware_screenshot": {[]string{"security", "allowHardwareScreenshot"}, "bool"},
 	"allow_usb_debug_dialog":    {[]string{"security", "allowUsbDebugDialog"}, "bool"},
 	"allow_nfc_tags":            {[]string{"security", "allowNfcTags"}, "bool"},
+	"allow_overview":            {[]string{"security", "allowOverview"}, "bool"},
 	"web_nfc_enabled":           {[]string{"security", "webNfcEnabled"}, "bool"},
+	"allow_intent_links":        {[]string{"security", "allowIntentLinks"}, "bool"},
 	"allow_remote_screenshot":   {[]string{"security", "allowRemoteScreenshot"}, "bool"},
 	"default_launcher":          {[]string{"security", "defaultLauncher"}, "bool"},
 	"screen_lock_compat":        {[]string{"security", "screenLockCompat"}, "bool"},
@@ -181,6 +187,9 @@ var flatKeyMapping = map[string]nestedTarget{
 	"lockscreen_rotation_lock_enabled": {[]string{"security", "lockscreen", "rotationLock"}, "bool"},
 
 	// ─── advanced ───────────────────────────────────────────────────────────
+	"scheduled_reboot_enabled":  {[]string{"advanced", "scheduledReboot", "enabled"}, "bool"},
+	"scheduled_reboot_time":     {[]string{"advanced", "scheduledReboot", "time"}, "string"},
+	"scheduled_reboot_days":     {[]string{"advanced", "scheduledReboot", "days"}, "int_list"},
 	"rest_api_enabled":          {[]string{"advanced", "restApi", "enabled"}, "bool"},
 	"rest_api_port":             {[]string{"advanced", "restApi", "port"}, "number"},
 	"rest_api_allow_control":    {[]string{"advanced", "restApi", "allowControl"}, "bool"},
@@ -311,6 +320,8 @@ func coerceConfigValue(val any, kind string) (any, bool) {
 			return nil, false
 		}
 		return nil, false
+	case "int_list":
+		return coerceIntList(val)
 	case "json":
 		if str, ok := val.(string); ok {
 			trimmed := strings.TrimSpace(str)
@@ -356,4 +367,49 @@ func cloneMap(in map[string]any) map[string]any {
 		}
 	}
 	return out
+}
+
+func coerceIntList(val any) (any, bool) {
+	switch raw := val.(type) {
+	case []int:
+		out := make([]int, len(raw))
+		copy(out, raw)
+		return out, true
+	case []any:
+		out := make([]int, 0, len(raw))
+		for _, item := range raw {
+			switch n := item.(type) {
+			case float64:
+				out = append(out, int(n))
+			case int:
+				out = append(out, n)
+			case string:
+				if parsed, err := strconv.Atoi(strings.TrimSpace(n)); err == nil {
+					out = append(out, parsed)
+				}
+			}
+		}
+		return out, true
+	case string:
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return []int{}, true
+		}
+		if strings.HasPrefix(trimmed, "[") {
+			var arr []any
+			if err := json.Unmarshal([]byte(trimmed), &arr); err == nil {
+				return coerceIntList(arr)
+			}
+		}
+		parts := strings.Split(trimmed, ",")
+		out := make([]int, 0, len(parts))
+		for _, p := range parts {
+			if parsed, err := strconv.Atoi(strings.TrimSpace(p)); err == nil {
+				out = append(out, parsed)
+			}
+		}
+		return out, true
+	default:
+		return nil, false
+	}
 }

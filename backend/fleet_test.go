@@ -358,23 +358,44 @@ func TestFlatBackupConfigNormalizationAndConfigPushHistory(t *testing.T) {
 	admin := "admin-flat"
 
 	_, tokRes, _ := doJSON(t, client, http.MethodPost, ts.URL+"/admin/tokens", admin, map[string]any{})
-	_, eRes, _ := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/devices/enroll/", "", map[string]any{"token": tokRes["token"].(string)})
+	_, eRes, _ := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/devices/enroll/", "", map[string]any{
+		"token": tokRes["token"].(string),
+		"device_info": map[string]any{
+			"model":         "Lenovo TB376FC",
+			"serial_number": "HA2B9C01",
+		},
+	})
 	devID, apiKey := eRes["device_id"].(string), eRes["api_key"].(string)
 
-	// Push flat/backup JSON matching real user payload (string booleans, flat keys, managed_apps, multi_app_appearance)
+	// Push flat/backup JSON matching real user payload + v2.2.1-beta.4 keys
 	code, pushRes, _ := doJSON(t, client, http.MethodPost, ts.URL+"/admin/devices/"+devID+"/config", admin, map[string]any{
 		"config": map[string]any{
-			"display_mode":           "external_app",
-			"external_app_mode":      "multi",
-			"kiosk_enabled":          "true",
-			"auto_launch":            "true",
-			"block_factory_reset":    "true",
-			"allow_power_button":     "false",
-			"return_mode":            "button",
-			"return_button_position": "top-left",
-			"webview_zoom_level":     "100",
+			"display_mode":                   "external_app",
+			"external_app_mode":              "multi",
+			"multi_app_home_button":          "true",
+			"multi_app_home_button_position": "bottom-left",
+			"media_player_blur_fill":         "true",
+			"app_theme":                      "dark",
+			"kiosk_enabled":                  "true",
+			"auto_launch":                    "true",
+			"block_factory_reset":            "true",
+			"allow_power_button":             "false",
+			"allow_overview":                 "true",
+			"allow_intent_links":             "true",
+			"return_mode":                    "button",
+			"return_button_position":         "top-left",
+			"webview_zoom_level":             "100",
+			"scheduled_reboot_enabled":       "true",
+			"scheduled_reboot_time":          "03:30",
+			"scheduled_reboot_days":          "1,3,5",
 			"managed_apps": []map[string]any{
-				{"packageName": "com.example.kioskapp", "displayName": "示例业务应用", "showOnHomeScreen": true},
+				{
+					"packageName":      "com.example.kioskapp",
+					"displayName":      "示例业务应用",
+					"customLabel":      "示例应用",
+					"customIcon":       "https://cdn.example.com/app-icon.png",
+					"showOnHomeScreen": true,
+				},
 			},
 			"multi_app_appearance": map[string]any{
 				"title":           "Example Kiosk Organization",
@@ -384,8 +405,8 @@ func TestFlatBackupConfigNormalizationAndConfigPushHistory(t *testing.T) {
 			},
 		},
 	})
-	if code != http.StatusOK || pushRes["converted_flat_keys"].(float64) < 10 {
-		t.Fatalf("expected flat keys converted, got %d %v", code, pushRes)
+	if code != http.StatusOK || pushRes["converted_flat_keys"].(float64) < 18 {
+		t.Fatalf("expected >=18 flat keys converted, got %d %v", code, pushRes)
 	}
 
 	// Verify pending ConfigPush appears immediately in /admin/overview history
@@ -395,9 +416,13 @@ func TestFlatBackupConfigNormalizationAndConfigPushHistory(t *testing.T) {
 		t.Fatalf("expected 1 pending config_push in overview history, got %v", hist1)
 	}
 
-	// Heartbeat receives properly nested general / display / security JSON (readable by StorageService.importConfig)
+	// Heartbeat reports Device Owner serial_number + imei and receives nested v2.2.1-beta.4 config
 	code, hbApply, _ := doJSON(t, client, http.MethodPost, ts.URL+"/api/v1/devices/"+devID+"/heartbeat/", apiKey, map[string]any{
 		"config_version": 0,
+		"system": map[string]any{
+			"serial_number": "HA2B9C01",
+			"imei":          "867530912345678",
+		},
 	})
 	if code != http.StatusOK || hbApply["sync_action"] != "apply" {
 		t.Fatalf("expected sync_action=apply, got %d %v", code, hbApply)
@@ -408,13 +433,38 @@ func TestFlatBackupConfigNormalizationAndConfigPushHistory(t *testing.T) {
 	}
 	gen := cfg["general"].(map[string]any)
 	ext := gen["externalApp"].(map[string]any)
+	mp := gen["mediaPlayer"].(map[string]any)
 	appObj := ext["appearance"].(map[string]any)
+	disp := cfg["display"].(map[string]any)
 	sec := cfg["security"].(map[string]any)
-	if gen["displayMode"] != "external_app" || ext["mode"] != "multi" || appObj["backgroundColor"] != "#ffffff" || sec["kioskEnabled"] != true || sec["allowPowerButton"] != false || sec["returnMode"] != "button" {
-		t.Fatalf("normalized nested config mismatch: general=%v security=%v", gen, sec)
+	adv := cfg["advanced"].(map[string]any)
+	sr := adv["scheduledReboot"].(map[string]any)
+	if gen["displayMode"] != "external_app" ||
+		ext["mode"] != "multi" ||
+		ext["homeButton"] != true ||
+		ext["homeButtonPosition"] != "bottom-left" ||
+		mp["blurFill"] != true ||
+		appObj["backgroundColor"] != "#ffffff" ||
+		disp["appTheme"] != "dark" ||
+		sec["kioskEnabled"] != true ||
+		sec["allowPowerButton"] != false ||
+		sec["allowOverview"] != true ||
+		sec["allowIntentLinks"] != true ||
+		sec["returnMode"] != "button" ||
+		sr["enabled"] != true ||
+		sr["time"] != "03:30" ||
+		len(sr["days"].([]any)) != 3 {
+		t.Fatalf("normalized nested config mismatch: general=%v display=%v security=%v advanced=%v", gen, disp, sec, adv)
 	}
 	if len(gen["managedApps"].([]any)) != 1 {
 		t.Fatalf("expected 1 managedApp in general.managedApps, got %v", gen["managedApps"])
+	}
+
+	// Verify serial_number & imei surfaced on DeviceSummary
+	_, ovAfterHb, _ := doJSON(t, client, http.MethodGet, ts.URL+"/admin/overview", admin, nil)
+	dev0 := ovAfterHb["devices"].([]any)[0].(map[string]any)
+	if dev0["serial_number"] != "HA2B9C01" || dev0["imei"] != "867530912345678" {
+		t.Fatalf("expected serial_number and imei on DeviceSummary, got %v", dev0)
 	}
 
 	// History item should now be "sent"

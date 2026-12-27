@@ -1080,7 +1080,7 @@ export function App() {
             FK
           </span>
           <div>
-            <div className="sidebar__org">{overview?.organization_name || 'FreeKiosk Cloud'}</div>
+            <div className="sidebar__org">{overview?.organization_name || 'Open FreeKiosk Cloud'}</div>
             <div className="sidebar__stack">Go · GORM · Laravel Go</div>
           </div>
         </div>
@@ -1578,6 +1578,27 @@ export function App() {
                         <div>
                           <dt>Android ID</dt>
                           <dd><code>{sys.android_id || telemetryModalDevice.device_info?.android_id || '—'}</code></dd>
+                        </div>
+                        <div>
+                          <dt>硬件序列号 (Serial)</dt>
+                          <dd>
+                            <code>
+                              {sys.serial_number ||
+                                telemetryModalDevice.serial_number ||
+                                telemetryModalDevice.device_info?.serial_number ||
+                                '—（需 Device Owner）'}
+                            </code>
+                          </dd>
+                        </div>
+                        <div>
+                          <dt>IMEI / MEID</dt>
+                          <dd>
+                            <code>
+                              {sys.imei ||
+                                telemetryModalDevice.imei ||
+                                '—（需 SIM + Device Owner）'}
+                            </code>
+                          </dd>
                         </div>
                         <div>
                           <dt>FreeKiosk / OS</dt>

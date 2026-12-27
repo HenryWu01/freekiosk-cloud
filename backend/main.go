@@ -23,7 +23,7 @@ func main() {
 	dbPath := os.Getenv("DB_PATH")
 	adminToken := os.Getenv("ADMIN_TOKEN")
 	encryptionKey := os.Getenv("ENCRYPTION_KEY")
-	orgName := envOr("ORG_NAME", "FreeKiosk Local Cloud")
+	orgName := envOr("ORG_NAME", "Open FreeKiosk Cloud")
 	publicBaseURL := strings.TrimRight(os.Getenv("PUBLIC_BASE_URL"), "/")
 	tlsCert := os.Getenv("TLS_CERT")
 	tlsKey := os.Getenv("TLS_KEY")
@@ -62,7 +62,7 @@ func main() {
 		FrontendDistDir: frontendDist,
 	})
 	if err != nil {
-		log.Fatalf("Failed to initialize FreeKiosk Mock Cloud server: %v", err)
+		log.Fatalf("Failed to initialize Open FreeKiosk Cloud server: %v", err)
 	}
 	defer srv.Close()
 
@@ -87,7 +87,7 @@ func main() {
 	}
 
 	fmt.Println("")
-	fmt.Println("=== FreeKiosk Lightweight Mock Cloud Server (Go + GORM + Laravel Go) ===")
+	fmt.Println("=== Open FreeKiosk Cloud (Go + GORM + Laravel Go) ===")
 	fmt.Printf("Listening:      %s://%s\n", proto, addr)
 	fmt.Printf("Public URL:     %s\n", displayBase)
 	fmt.Printf("SQLite DB:      %s\n", srv.Service.DBPath)

@@ -23,7 +23,7 @@ type Server struct {
 	Service *services.CloudService
 }
 
-// Options configures the FreeKiosk Mock Cloud application.
+// Options configures the Open FreeKiosk Cloud application.
 type Options struct {
 	DataDir         string
 	DBPath          string
@@ -52,7 +52,7 @@ func (s *Server) Close() error {
 	return firstErr
 }
 
-// New constructs a fully wired Official Laravel Go + GORM FreeKiosk Cloud server.
+// New constructs a fully wired Official Laravel Go + GORM Open FreeKiosk Cloud server.
 func New(opts Options) (*Server, error) {
 	svc, err := services.NewCloudService(services.Options{
 		DataDir:         opts.DataDir,

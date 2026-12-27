@@ -334,7 +334,7 @@ func (s *CloudService) TestAlertChannel(channelID string) error {
 	if err := s.DB.First(&ch, "id = ?", channelID).Error; err != nil {
 		return errors.New("alert channel not found")
 	}
-	msg := fmt.Sprintf("[%s] 这是一条来自 FreeKiosk Local Cloud 的测试告警通知（%s）", s.OrgName, FormatTime(time.Now().UTC()))
+	msg := fmt.Sprintf("[%s] 这是一条来自 Open FreeKiosk Cloud 的测试告警通知（%s）", s.OrgName, FormatTime(time.Now().UTC()))
 	err := s.deliverToChannel(&ch, "test-device", "测试设备", "test", "info", msg)
 	evt := models.AlertEvent{
 		CreatedAt:  time.Now().UTC(),

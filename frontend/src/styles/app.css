@@ -1,5 +1,5 @@
 /* ============================================================================
-   FreeKiosk Local Cloud · Blue & White Precision Operations Theme
+   Open FreeKiosk Cloud · Blue & White Precision Operations Theme
    Palette Tokens:
      --bg-canvas:   #F5F8FC  (Porcelain cool-white workspace)
      --bg-surface:  #FFFFFF  (Pure white operational panels)
@@ -757,6 +757,8 @@ input[type='text'],
 input[type='password'],
 input[type='url'],
 input[type='number'],
+input[type='search'],
+input[type='time'],
 select,
 textarea {
   width: 100%;
@@ -1624,6 +1626,107 @@ select:disabled {
   display: flex;
   gap: 0.4rem;
   flex-wrap: wrap;
+}
+
+.device-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.device-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-width: 240px;
+  max-width: 340px;
+  flex: 1;
+}
+
+.device-search-icon {
+  position: absolute;
+  left: 0.7rem;
+  color: var(--ink-muted);
+  pointer-events: none;
+}
+
+.device-search-input {
+  padding-left: 2rem !important;
+  font-size: 0.8125rem !important;
+}
+
+.managed-apps-add {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  margin-bottom: 0.75rem;
+}
+
+.managed-apps-add input {
+  flex: 1;
+}
+
+.managed-apps-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.managed-app-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55rem;
+  padding: 0.65rem;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+}
+
+.managed-app-row__order {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.managed-app-row__fields {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  min-width: 0;
+}
+
+.day-pills {
+  display: flex;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+  margin-top: 0.2rem;
+}
+
+.day-pill {
+  appearance: none;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--ink-muted);
+  font: inherit;
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 0.3rem 0.55rem;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.day-pill.is-active {
+  background: var(--brand-blue);
+  color: #ffffff;
+  border-color: var(--brand-blue);
+}
+
+.day-pill:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .filter-pill {

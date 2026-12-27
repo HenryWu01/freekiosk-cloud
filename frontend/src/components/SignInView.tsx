@@ -30,23 +30,23 @@ export function SignInView({
 
   return (
     <main className="signin-shell">
-      <section className="signin-layout" aria-label="连接本地云端控制台">
+      <section className="signin-layout" aria-label="连接 Open FreeKiosk Cloud 控制台">
         <aside className="signin-hero">
           <div className="signin-brand">
             <span className="brand-mark brand-mark--light" aria-hidden="true">
               FK
             </span>
             <div>
-              <div className="signin-brand__title">FreeKiosk Local Cloud</div>
-              <div className="signin-brand__sub">本地化静默更新与设备管控</div>
+              <div className="signin-brand__title">Open FreeKiosk Cloud</div>
+              <div className="signin-brand__sub">一个轻量化的 FreeKiosk Cloud 实现</div>
             </div>
           </div>
 
           <h1 className="signin-hero__headline">
-            云端托管防篡改、漂移自动纠偏与静默 OTA 集群控制台
+            Open FreeKiosk Cloud
           </h1>
           <p className="signin-hero__lead">
-            基于 Go + GORM 与官方 Laravel Go 构建的轻量本地控制面，深度对齐 FreeKiosk Cloud 设备协议与托管行为。
+            一个轻量化的 FreeKiosk Cloud 实现。基于 Go + GORM 与 Laravel Go 构建的轻量本地控制面，实现 FreeKiosk Cloud 的核心功能。
           </p>
 
           <ul className="signin-pillars">

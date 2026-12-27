@@ -106,6 +106,8 @@ type DeviceSummary struct {
 	Transport                 string         `json:"transport"`
 	UnenrolledAt              *string        `json:"unenrolled_at"`
 	ForceUnenroll             bool           `json:"force_unenroll"`
+	SerialNumber              string         `json:"serial_number"`
+	IMEI                      string         `json:"imei"`
 	DeviceInfo                map[string]any `json:"device_info"`
 	Telemetry                 map[string]any `json:"telemetry"`
 	ConfigVersion             int            `json:"config_version"`
@@ -204,7 +206,7 @@ func NewCloudService(opts Options) (*CloudService, error) {
 		return nil, err
 	}
 	orgName, err := svc.loadOrCreateSetting("organization_name", strings.TrimSpace(opts.OrgName), func() string {
-		return "FreeKiosk Local Cloud"
+		return "Open FreeKiosk Cloud"
 	})
 	if err != nil {
 		return nil, err
@@ -427,6 +429,18 @@ func (s *CloudService) SanitizeDeviceForAdmin(dev *models.Device) DeviceSummary 
 		_ = json.Unmarshal([]byte(dev.DriftSummaryJSON), &driftItems)
 	}
 
+	deviceInfo := DecodeJSONMap(dev.DeviceInfoJSON)
+	telemetry := DecodeJSONMap(dev.TelemetryJSON)
+	sysTel, _ := telemetry["system"].(map[string]any)
+	serialNumber := firstNonEmptyString(
+		stringFromMap(sysTel, "serial_number"),
+		stringFromMap(deviceInfo, "serial_number"),
+	)
+	imei := firstNonEmptyString(
+		stringFromMap(sysTel, "imei"),
+		stringFromMap(deviceInfo, "imei"),
+	)
+
 	_, screenshotErr := os.Stat(s.ScreenshotPath(dev.DeviceID))
 	return DeviceSummary{
 		DeviceID:                  dev.DeviceID,
@@ -452,8 +466,10 @@ func (s *CloudService) SanitizeDeviceForAdmin(dev *models.Device) DeviceSummary 
 		Transport:                 transport,
 		UnenrolledAt:              unenrolledStr,
 		ForceUnenroll:             dev.ForceUnenroll,
-		DeviceInfo:                DecodeJSONMap(dev.DeviceInfoJSON),
-		Telemetry:                 DecodeJSONMap(dev.TelemetryJSON),
+		SerialNumber:              serialNumber,
+		IMEI:                      imei,
+		DeviceInfo:                deviceInfo,
+		Telemetry:                 telemetry,
 		ConfigVersion:             dev.ConfigVersion,
 		ConfigUpdatedAt:           dev.ConfigUpdatedAt,
 		HasPendingConfig:          dev.PendingConfigJSON != "" || dev.PendingSensitiveConfigEnc != "",
@@ -727,4 +743,21 @@ func DecodeJSONAny(raw string) any {
 		return nil
 	}
 	return out
+}
+
+func stringFromMap(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
+	s, _ := m[key].(string)
+	return strings.TrimSpace(s)
+}
+
+func firstNonEmptyString(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }

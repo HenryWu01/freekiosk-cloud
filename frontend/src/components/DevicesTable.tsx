@@ -12,6 +12,7 @@ import {
   Plane,
   Plug,
   RotateCcw,
+  Search,
   ShieldCheck,
   Signal,
   Sliders,
@@ -59,6 +60,7 @@ export function DevicesTable({
   onGoToTokens,
 }: DevicesTableProps) {
   const [groupFilter, setGroupFilter] = useState<string>('all');
+  const [searchQuery, setSearchQuery] = useState<string>('');
 
   if (devices.length === 0) {
     return (
@@ -77,10 +79,31 @@ export function DevicesTable({
     );
   }
 
+  const normalizedQuery = searchQuery.trim().toLowerCase();
   const visibleDevices = devices.filter((d) => {
-    if (groupFilter === 'all') return true;
-    if (groupFilter === 'ungrouped') return !d.group_id;
-    return d.group_id === groupFilter;
+    if (groupFilter === 'ungrouped' && d.group_id) return false;
+    if (groupFilter !== 'all' && groupFilter !== 'ungrouped' && d.group_id !== groupFilter) {
+      return false;
+    }
+    if (!normalizedQuery) return true;
+    const haystack = [
+      d.name,
+      d.device_id,
+      d.serial_number,
+      d.imei,
+      d.device_info?.model,
+      d.device_info?.manufacturer,
+      d.device_info?.serial_number,
+      d.telemetry?.system?.model,
+      d.telemetry?.system?.serial_number,
+      d.telemetry?.system?.imei,
+      d.telemetry?.system?.android_id,
+      d.telemetry?.network?.ip_address,
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
+    return haystack.includes(normalizedQuery);
   });
 
   // Capability-aware column header: if all visible devices are TV boxes without battery, adapt label cleanly
@@ -94,38 +117,53 @@ export function DevicesTable({
 
   return (
     <div className="section-stack">
-      {groups.length > 0 ? (
-        <div className="filter-bar" role="group" aria-label="按分组筛选设备">
-          <button
-            type="button"
-            className={groupFilter === 'all' ? 'filter-pill is-active' : 'filter-pill'}
-            onClick={() => setGroupFilter('all')}
-          >
-            全部 ({devices.length})
-          </button>
-          {groups.map((g) => (
+      <div className="device-toolbar">
+        {groups.length > 0 ? (
+          <div className="filter-bar" role="group" aria-label="按分组筛选设备">
             <button
-              key={g.id}
               type="button"
-              className={groupFilter === g.id ? 'filter-pill is-active' : 'filter-pill'}
-              onClick={() => setGroupFilter(g.id)}
+              className={groupFilter === 'all' ? 'filter-pill is-active' : 'filter-pill'}
+              onClick={() => setGroupFilter('all')}
             >
-              {g.name} ({g.device_count})
+              全部 ({devices.length})
             </button>
-          ))}
-          <button
-            type="button"
-            className={groupFilter === 'ungrouped' ? 'filter-pill is-active' : 'filter-pill'}
-            onClick={() => setGroupFilter('ungrouped')}
-          >
-            未分组 ({devices.filter((d) => !d.group_id).length})
-          </button>
+            {groups.map((g) => (
+              <button
+                key={g.id}
+                type="button"
+                className={groupFilter === g.id ? 'filter-pill is-active' : 'filter-pill'}
+                onClick={() => setGroupFilter(g.id)}
+              >
+                {g.name} ({g.device_count})
+              </button>
+            ))}
+            <button
+              type="button"
+              className={groupFilter === 'ungrouped' ? 'filter-pill is-active' : 'filter-pill'}
+              onClick={() => setGroupFilter('ungrouped')}
+            >
+              未分组 ({devices.filter((d) => !d.group_id).length})
+            </button>
+          </div>
+        ) : (
+          <div />
+        )}
+        <div className="device-search-wrap">
+          <Search size={14} className="device-search-icon" aria-hidden="true" />
+          <input
+            type="search"
+            className="device-search-input"
+            aria-label="搜索设备（名称、序列号、IMEI、型号或 IP）"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="搜索名称 / 序列号 / IMEI / IP…"
+          />
         </div>
-      ) : null}
+      </div>
 
       {visibleDevices.length === 0 ? (
         <div className="empty-state empty-state--compact">
-          <p>该分组下暂无已注册设备。</p>
+          <p>{normalizedQuery ? '没有匹配该检索条件的设备。' : '该分组下暂无已注册设备。'}</p>
         </div>
       ) : (
         <div
@@ -159,6 +197,8 @@ export function DevicesTable({
 
                 const isDeviceOwner = isDeviceOwnerCapable(dev);
                 const displayName = getDeviceDisplayName(dev);
+                const serialNumber =
+                  dev.serial_number || sys?.serial_number || dev.device_info?.serial_number || '';
                 const formFactor = sys?.form_factor || dev.device_info?.form_factor || 'tablet';
                 const appVer =
                   sys?.app_version || app?.version || dev.device_info?.app_version || '—';
@@ -177,6 +217,11 @@ export function DevicesTable({
                         <span className="device-cell__name">{displayName}</span>
                         <div className="device-cell__meta">
                           <code className="mono-chip">{dev.device_id.slice(0, 8)}</code>
+                          {serialNumber ? (
+                            <code className="mono-chip" title={`硬件序列号：${serialNumber}`}>
+                              SN: {serialNumber}
+                            </code>
+                          ) : null}
                           <span className="form-chip">
                             {formFactor === 'tv' ? (
                               <>
